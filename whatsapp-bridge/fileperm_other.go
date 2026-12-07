@@ -10,6 +10,8 @@ const unixPermissionsEnforced = false
 
 const uploadOpenFlags = 0
 
+const tokenFileOpenFlags = 0
+
 func setPrivateUmask() {}
 
 func ownedByCurrentUser(fi os.FileInfo) (bool, bool) { return false, false }

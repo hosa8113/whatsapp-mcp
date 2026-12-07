@@ -14,6 +14,9 @@ const unixPermissionsEnforced = true
 // Extra open flags for reading untrusted upload files: do not block on FIFOs.
 const uploadOpenFlags = syscall.O_NONBLOCK
 
+// Open flags for the token file: never follow a symlink, never block.
+const tokenFileOpenFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+
 // setPrivateUmask makes every file and directory created by this process
 // (including SQLite WAL/SHM/journal files) inaccessible to group and others.
 func setPrivateUmask() {

@@ -82,8 +82,8 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		cfg.Port = port
 	}
 
-	token := getenv(envBridgeToken)
-	if err := validateToken(token); err != nil {
+	token, err := loadBridgeToken(getenv)
+	if err != nil {
 		return Config{}, err
 	}
 	cfg.Token = token
@@ -133,24 +133,25 @@ func validateHost(host string) error {
 	return fmt.Errorf("%s must be an IP address or hostname without scheme, port or path", envBridgeHost)
 }
 
-func validateToken(token string) error {
+// validateToken checks a token from the variable or file named by source.
+func validateToken(token, source string) error {
 	if token == "" {
-		return fmt.Errorf("%s is required (generate one with: openssl rand -hex 32)", envBridgeToken)
+		return fmt.Errorf("%s is required (generate one with: openssl rand -hex 32)", source)
 	}
 	if len(token) < minTokenLength {
-		return fmt.Errorf("%s must be at least %d characters long", envBridgeToken, minTokenLength)
+		return fmt.Errorf("%s must be at least %d characters long", source, minTokenLength)
 	}
 	if !tokenPattern.MatchString(token) {
-		return fmt.Errorf("%s contains invalid characters (allowed: A-Z a-z 0-9 - . _ ~ + / and trailing =)", envBridgeToken)
+		return fmt.Errorf("%s contains invalid characters (allowed: A-Z a-z 0-9 - . _ ~ + / and trailing =)", source)
 	}
 	lower := strings.ToLower(token)
 	for _, marker := range insecureTokenMarkers {
 		if strings.Contains(lower, marker) {
-			return fmt.Errorf("%s looks like a placeholder value; generate a random token", envBridgeToken)
+			return fmt.Errorf("%s looks like a placeholder value; generate a random token", source)
 		}
 	}
 	if distinctChars(token) < minTokenDistinctChars {
-		return fmt.Errorf("%s has too little variety; generate a random token", envBridgeToken)
+		return fmt.Errorf("%s has too little variety; generate a random token", source)
 	}
 	return nil
 }

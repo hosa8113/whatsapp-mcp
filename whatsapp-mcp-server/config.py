@@ -1,14 +1,17 @@
 """Configuration for the WhatsApp MCP server.
 
-All values come from environment variables. Nothing here performs network or
-filesystem access, so importing this module has no side effects. Error
-messages name variables but never include their values.
+All values come from environment variables. Nothing here performs network
+access, and importing this module has no side effects; the only file read is
+the token file in read_token_file, when the token is needed. Error messages
+name variables but never include their values.
 """
 
+import errno
 import hashlib
 import ipaddress
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Tuple
@@ -16,6 +19,7 @@ from urllib.parse import urlsplit
 
 ENV_BRIDGE_URL = "WHATSAPP_BRIDGE_URL"
 ENV_BRIDGE_TOKEN = "WHATSAPP_BRIDGE_TOKEN"
+ENV_BRIDGE_TOKEN_FILE = "WHATSAPP_BRIDGE_TOKEN_FILE"
 ENV_MESSAGES_DB = "WHATSAPP_MESSAGES_DB"
 ENV_CHAT_SYNC_MODE = "WHATSAPP_CHAT_SYNC_MODE"
 ENV_CHAT_ALLOWLIST = "WHATSAPP_CHAT_ALLOWLIST"
@@ -51,6 +55,8 @@ DEFAULT_MESSAGES_DB = PROJECT_ROOT / "whatsapp-bridge" / "store" / "messages.db"
 
 MIN_TOKEN_LENGTH = 32
 MIN_TOKEN_DISTINCT_CHARS = 8
+# Same limit as maxTokenFileBytes in whatsapp-bridge/token_file.go
+MAX_TOKEN_FILE_BYTES = 1024
 # RFC 6750 b64token; must match the bridge's validation.
 _TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9\-._~+/]+=*$")
 _INSECURE_TOKEN_MARKERS = (
@@ -100,19 +106,122 @@ def validate_bridge_url(raw: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def validate_token(token: Optional[str]) -> str:
+def validate_token(token: Optional[str], source: str = ENV_BRIDGE_TOKEN) -> str:
+    """Validate a token from the variable or file named by source."""
     if not token:
-        raise ConfigError(f"{ENV_BRIDGE_TOKEN} is required (generate one with: openssl rand -hex 32)")
+        raise ConfigError(
+            f"{ENV_BRIDGE_TOKEN} or {ENV_BRIDGE_TOKEN_FILE} is required (generate a token with: openssl rand -hex 32)"
+        )
     if len(token) < MIN_TOKEN_LENGTH:
-        raise ConfigError(f"{ENV_BRIDGE_TOKEN} must be at least {MIN_TOKEN_LENGTH} characters long")
+        raise ConfigError(f"{source} must be at least {MIN_TOKEN_LENGTH} characters long")
     if not _TOKEN_PATTERN.match(token) or token != token.strip() or "\n" in token:
-        raise ConfigError(f"{ENV_BRIDGE_TOKEN} contains invalid characters")
+        raise ConfigError(f"{source} contains invalid characters")
     lower = token.lower()
     if any(marker in lower for marker in _INSECURE_TOKEN_MARKERS):
-        raise ConfigError(f"{ENV_BRIDGE_TOKEN} looks like a placeholder value; generate a random token")
+        raise ConfigError(f"{source} looks like a placeholder value; generate a random token")
     if len(set(token)) < MIN_TOKEN_DISTINCT_CHARS:
-        raise ConfigError(f"{ENV_BRIDGE_TOKEN} has too little variety; generate a random token")
+        raise ConfigError(f"{source} has too little variety; generate a random token")
     return token
+
+
+def check_token_source(env: Optional[Mapping[str, str]] = None) -> None:
+    """Reject configuring the token both directly and as a file.
+
+    Reads no file, so it can run at startup even without tool groups.
+    """
+    env = os.environ if env is None else env
+    if env.get(ENV_BRIDGE_TOKEN) and env.get(ENV_BRIDGE_TOKEN_FILE):
+        raise ConfigError(f"set either {ENV_BRIDGE_TOKEN} or {ENV_BRIDGE_TOKEN_FILE}, not both")
+
+
+def _os_error_kind(exc: OSError) -> str:
+    if exc.errno == errno.ENOENT:
+        return "does not exist"
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return "permission denied"
+    if exc.errno == errno.ELOOP:
+        return "must not be a symlink"
+    return "i/o error"
+
+
+def _check_token_file_stat(st: os.stat_result) -> None:
+    if stat.S_ISLNK(st.st_mode):
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} must be a regular file")
+    if st.st_size > MAX_TOKEN_FILE_BYTES:
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} is larger than {MAX_TOKEN_FILE_BYTES} bytes")
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} is not owned by the user running this process")
+        if st.st_nlink != 1:
+            raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} must not have additional hard links")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} must not be accessible to group or others (chmod 600 or 400)")
+
+
+def read_token_file(path: str) -> str:
+    """Read the token file with the same rules as readTokenFile in the bridge.
+
+    Absolute path to a regular file (the last component must not be a
+    symlink; no FIFO, device or socket), owned by the current user, no
+    group/other permissions, a single hard link, at most
+    MAX_TOKEN_FILE_BYTES. lstat before opening (devices and FIFOs are never
+    opened) and fstat on the descriptor must refer to the same file. Exactly
+    one trailing newline is removed. Errors never contain the path or token.
+    """
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} contains control characters")
+    if not os.path.isabs(path):
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} must be an absolute path")
+    try:
+        before = os.lstat(path)
+    except OSError as e:
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} cannot be read: {_os_error_kind(e)}") from None
+    _check_token_file_stat(before)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as e:
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} cannot be opened: {_os_error_kind(e)}") from None
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} was replaced while it was opened")
+        _check_token_file_stat(opened)
+        chunks, size = [], 0
+        while size <= MAX_TOKEN_FILE_BYTES:
+            chunk = os.read(fd, MAX_TOKEN_FILE_BYTES + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    except OSError as e:
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} cannot be read: {_os_error_kind(e)}") from None
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    if len(data) > MAX_TOKEN_FILE_BYTES:
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} is larger than {MAX_TOKEN_FILE_BYTES} bytes")
+    try:
+        token = data.decode("ascii")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} contains invalid characters") from None
+    if token.endswith("\n"):
+        token = token[:-1]
+    if not token:
+        raise ConfigError(f"{ENV_BRIDGE_TOKEN_FILE} is empty")
+    return token
+
+
+def load_bridge_token(env: Optional[Mapping[str, str]] = None) -> str:
+    """Return the validated token from WHATSAPP_BRIDGE_TOKEN or WHATSAPP_BRIDGE_TOKEN_FILE."""
+    env = os.environ if env is None else env
+    check_token_source(env)
+    path = env.get(ENV_BRIDGE_TOKEN_FILE)
+    if path:
+        return validate_token(read_token_file(path), source=ENV_BRIDGE_TOKEN_FILE)
+    return validate_token(env.get(ENV_BRIDGE_TOKEN))
 
 
 def is_loopback_host(host: str) -> bool:
@@ -128,7 +237,7 @@ def load_bridge_settings(env: Optional[Mapping[str, str]] = None) -> BridgeSetti
     """Load and validate everything needed to call the bridge REST API."""
     env = os.environ if env is None else env
     base_url = validate_bridge_url(env.get(ENV_BRIDGE_URL) or DEFAULT_BRIDGE_URL)
-    token = validate_token(env.get(ENV_BRIDGE_TOKEN))
+    token = load_bridge_token(env)
     return BridgeSettings(base_url=base_url, token=token)
 
 

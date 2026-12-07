@@ -12,6 +12,7 @@ from app_logging import configure_logging, log_event
 from config import (
     BRIDGE_TOOL_GROUPS,
     ConfigError,
+    check_token_source,
     load_log_config,
     load_max_upload_bytes,
     load_sync_policy,
@@ -421,6 +422,7 @@ if __name__ == "__main__":
         configure_logging(log_config)
         groups = load_tool_groups()
         load_sync_policy()
+        check_token_source()
         if BRIDGE_TOOL_GROUPS.intersection(groups):
             bridge_client.get_settings()
         if "send" in groups:
