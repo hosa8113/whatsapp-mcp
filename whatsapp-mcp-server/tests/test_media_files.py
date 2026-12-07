@@ -70,8 +70,7 @@ class MediaTestCase(unittest.TestCase):
         self.assertNotIn(str(self.base), str(ctx.exception))
 
     def bridge_mock(self):
-        return mock.patch.object(requests.Session, "request", autospec=True,
-                                 side_effect=lambda *a, **k: fakes.response(200, {"success": True, "message": "ok"}))
+        return mock.patch.object(requests.Session, "request", autospec=True, side_effect=fakes.session_router())
 
 
 class UploadPathTests(MediaTestCase):
@@ -165,7 +164,7 @@ class SendToolTests(MediaTestCase):
                 whatsapp.send_audio_message("10000000009", str(self.outside)),
                 whatsapp.send_audio_message("10000000009", "missing.mp3"),
             ]
-        req.assert_not_called()
+        self.assertEqual(fakes.send_calls(req), [])
         for success, message in results:
             self.assertFalse(success)
             for secret in (MARKER.decode(), self.token, str(self.outside)):
@@ -195,7 +194,7 @@ class AudioConversionTests(MediaTestCase):
                         magic=path.read_bytes()[:4], name=path.name)
             return fakes.response(200, {"success": True, "message": "ok"})
 
-        with mock.patch.object(requests.Session, "request", autospec=True, side_effect=inspect):
+        with mock.patch.object(requests.Session, "request", autospec=True, side_effect=fakes.session_router(inspect)):
             success, _ = whatsapp.send_audio_message("10000000009", "voice.wav")
         self.assertTrue(success)
         self.assertEqual(seen["parent"], self.upload)
@@ -207,8 +206,10 @@ class AudioConversionTests(MediaTestCase):
 
     def test_temp_file_removed_when_bridge_call_fails(self):
         write_wav(self.upload / "voice.wav")
-        with mock.patch.object(requests.Session, "request", autospec=True, side_effect=requests.ConnectionError("down")):
+        with mock.patch.object(requests.Session, "request", autospec=True,
+                               side_effect=fakes.session_router(requests.ConnectionError("down"))) as req:
             success, _ = whatsapp.send_audio_message("10000000009", "voice.wav")
+        self.assertEqual(len(fakes.send_calls(req)), 1, "conversion succeeded, the send call failed")
         self.assertFalse(success)
         self.assertEqual(self.temp_files(), [])
 
@@ -217,7 +218,7 @@ class AudioConversionTests(MediaTestCase):
         with self.bridge_mock() as req:
             success, message = whatsapp.send_audio_message("10000000009", "broken.mp3")
         self.assertFalse(success)
-        req.assert_not_called()
+        self.assertEqual(fakes.send_calls(req), [])
         self.assertEqual(self.temp_files(), [])
         self.assertNotIn(MARKER.decode(), message)
 
@@ -248,7 +249,7 @@ class AudioConversionTests(MediaTestCase):
                 self.put(name, content.encode())
                 success, _ = whatsapp.send_audio_message("10000000009", name)
                 self.assertFalse(success)
-                req.assert_not_called()
+                self.assertEqual(fakes.send_calls(req), [])
         self.assertEqual(self.temp_files(), [])
 
 
@@ -289,7 +290,7 @@ class FfmpegInvocationTests(MediaTestCase):
             success, message = whatsapp.send_audio_message("10000000009", "voice.wav")
         self.assertFalse(success)
         self.assertIn("ffmpeg is not installed", message)
-        req.assert_not_called()
+        self.assertEqual(fakes.send_calls(req), [])
         self.assertEqual([p for p in self.upload.iterdir() if p.name.startswith(".mcp-audio-")], [])
 
 

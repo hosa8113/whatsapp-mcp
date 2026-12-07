@@ -268,7 +268,7 @@ func newTestMediaDirs(t *testing.T) *MediaDirs {
 func newAPI(t *testing.T, s *MessageStore) *apiClient {
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t))
+	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t), SendPolicy{})
 	return &apiClient{t: t, handler: requireBearerToken(token, mux), token: token}
 }
 
@@ -431,6 +431,8 @@ func TestPolicyEndpointDescribesPolicyWithoutPersonalData(t *testing.T) {
 		"sync_mode":                    "allowlist",
 		"monitor_write_enabled":        true,
 		"static_allowlist_fingerprint": s.policy.AllowlistFingerprint(),
+		"send_mode":                    "none",
+		"send_allowlist_fingerprint":   SendPolicy{}.AllowlistFingerprint(),
 	}
 	if len(body) != len(want) {
 		t.Fatalf("unexpected fields: %v", body)

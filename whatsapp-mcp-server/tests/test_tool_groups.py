@@ -134,13 +134,14 @@ class StdioProtocolTests(unittest.TestCase):
 
         return asyncio.run(asyncio.wait_for(session(), timeout=60))
 
-    def go_verified_policy_body(self):
+    def go_verified_policy_body(self, send_mode="none"):
         """Policy body with the fingerprint value that the Go tests verify for CHAT_A."""
         vectors = json.loads((config.PROJECT_ROOT / "testdata" / "sync_policy_vectors.json").read_text())
         fingerprint = next(f["fingerprint"] for f in vectors["fingerprints"] if f["name"] == "single")
         return {
             "success": True, "policy_version": vectors["policy_version"], "sync_mode": "allowlist",
             "monitor_write_enabled": False, "static_allowlist_fingerprint": fingerprint,
+            "send_mode": send_mode, "send_allowlist_fingerprint": fakes.EMPTY_SEND_ALLOWLIST_FINGERPRINT,
         }
 
     def test_read_only_session(self):
@@ -187,7 +188,7 @@ class StdioProtocolTests(unittest.TestCase):
         upload = tempfile.TemporaryDirectory()
         self.addCleanup(upload.cleanup)
         marker = "SYNTHETIC-DEBUG-MARKER"
-        with RecordingServer(fakes.json_responder(self.go_verified_policy_body())) as bridge:
+        with RecordingServer(fakes.json_responder(self.go_verified_policy_body(send_mode="all"))) as bridge:
             env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")}
             env.update({
                 "WHATSAPP_MCP_TOOL_GROUPS": "read,send,media,admin", "WHATSAPP_BRIDGE_TOKEN": token,

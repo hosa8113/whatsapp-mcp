@@ -289,14 +289,6 @@ func extractTextContent(msg *waProto.Message) string {
 	return ""
 }
 
-// SendMessageResponse represents the response for the send message API
-type SendMessageResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
-	// Status is "sent", "failed" or "unknown" (may have been delivered; do not resend)
-	Status string `json:"status,omitempty"`
-}
-
 // SendMessageRequest represents the request body for the send message API
 type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
@@ -312,45 +304,23 @@ type SendMessageRequest struct {
 	ContextID string `json:"context_id,omitempty"`
 }
 
-// Function to send a WhatsApp message
-func sendWhatsAppMessage(ctx context.Context, client *whatsmeow.Client, recipient string, message string, media *UploadedMedia) (sendOutcome, string) {
-	return sendWhatsAppMessageEx(ctx, client, recipient, message, media, "", "", "")
-}
-
-// sendWhatsAppMessageEx is sendWhatsAppMessage plus optional interactive-reply
-// simulation. When replyID is non-empty the message is delivered as a genuine
-// list/button reply (ListResponseMessage / ButtonsResponseMessage) so the
-// receiving system sees metadata.list_reply.id — the same payload a real tap
-// produces — instead of plain text.
+// sendWhatsAppMessageEx sends a text or media message with optional
+// interactive-reply simulation. When replyID is non-empty the message is
+// delivered as a genuine list/button reply (ListResponseMessage /
+// ButtonsResponseMessage) so the receiving system sees
+// metadata.list_reply.id — the same payload a real tap produces — instead of
+// plain text.
+// recipientJID must come from normalizeRecipient and have passed the
+// SendPolicy; this function performs no authorization of its own.
 // media must come from MediaDirs.ReadUpload; it is never read from a path here.
 // ctx bounds and cancels upload and send. Once SendMessage has been called,
 // a timeout or cancellation means the delivery state is unknown.
-func sendWhatsAppMessageEx(ctx context.Context, client *whatsmeow.Client, recipient string, message string, media *UploadedMedia, replyID string, replyType string, contextID string) (sendOutcome, string) {
+func sendWhatsAppMessageEx(ctx context.Context, client *whatsmeow.Client, recipientJID types.JID, message string, media *UploadedMedia, replyID string, replyType string, contextID string) (sendOutcome, string) {
 	if !client.IsConnected() {
 		return sendFailed, "Not connected to WhatsApp"
 	}
 
-	// Create JID for recipient
-	var recipientJID types.JID
 	var err error
-
-	// Check if recipient is a JID
-	isJID := strings.Contains(recipient, "@")
-
-	if isJID {
-		// Parse the JID string
-		recipientJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return sendFailed, "Error parsing recipient JID"
-		}
-	} else {
-		// Create JID from phone number
-		recipientJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
-	}
-
 	msg := &waProto.Message{}
 
 	// Check if we have media to send
@@ -525,7 +495,7 @@ func sendWhatsAppMessageEx(ctx context.Context, client *whatsmeow.Client, recipi
 		return outcome, fmt.Sprintf("Error sending message (%s)", errorCategory(err))
 	}
 
-	return sendSent, fmt.Sprintf("Message sent to %s", recipient)
+	return sendSent, "Message sent"
 }
 
 // Extract media info from a message
@@ -823,7 +793,7 @@ func extractDirectPathFromURL(url string) string {
 // running operations during shutdown.
 func startRESTServer(opsCtx context.Context, cfg Config, client *whatsmeow.Client, messageStore *MessageStore, media *MediaDirs) (*http.Server, error) {
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, client, messageStore, media)
+	registerRESTRoutes(mux, client, messageStore, media, cfg.Send)
 	server := newRESTServer(cfg, mux)
 	server.BaseContext = func(net.Listener) context.Context { return opsCtx }
 
@@ -843,66 +813,10 @@ func startRESTServer(opsCtx context.Context, cfg Config, client *whatsmeow.Clien
 
 // registerRESTRoutes registers the bridge API handlers on mux. Authentication
 // is applied to the whole mux by newRESTServer, not per route.
-func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageStore *MessageStore, media *MediaDirs) {
-	// Handler for sending messages
-	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
-		// Only allow POST requests
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		// Parse the request body
-		var req SendMessageRequest
-		if !decodeJSONBody(w, r, &req) {
-			return
-		}
-
-		// Validate request
-		if req.Recipient == "" {
-			http.Error(w, "Recipient is required", http.StatusBadRequest)
-			return
-		}
-
-		if req.Message == "" && req.MediaPath == "" && req.ReplyID == "" {
-			http.Error(w, "Message or media path is required", http.StatusBadRequest)
-			return
-		}
-
-		// The deadline cancels upload and send; a disconnecting client cancels too.
-		timeout := sendTextTimeout
-		if req.MediaPath != "" {
-			timeout = mediaOperationTimeout
-			if !media.tryAcquire() {
-				writeJSON(w, http.StatusServiceUnavailable, SendMessageResponse{Success: false, Status: string(sendFailed), Message: "Too many concurrent media operations, try again later"})
-				return
-			}
-			defer media.release()
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
-		defer cancel()
-
-		// Media is only ever read from the upload directory, before anything is sent
-		var upload *UploadedMedia
-		if req.MediaPath != "" {
-			var err error
-			if upload, err = media.ReadUpload(req.MediaPath); err != nil {
-				writeJSON(w, mediaErrorStatus(err), SendMessageResponse{Success: false, Status: string(sendFailed), Message: err.Error()})
-				return
-			}
-		}
-
-		// Send the message (no content, recipient or path is logged)
-		outcome, message := sendWhatsAppMessageEx(ctx, client, req.Recipient, req.Message, upload, req.ReplyID, req.ReplyType, req.ContextID)
-		appLog.Info("message_send_result", "request_id", requestIDOf(r.Context()), "outcome", string(outcome),
-			"has_media", upload != nil, "interactive_reply", req.ReplyID != "")
-
-		writeJSON(w, sendStatusCode(outcome), SendMessageResponse{
-			Success: outcome == sendSent,
-			Message: message,
-			Status:  string(outcome),
-		})
-	})
+func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageStore *MessageStore, media *MediaDirs, send SendPolicy) {
+	// Sending: the send policy is applied before any media or WhatsApp access
+	mux.HandleFunc("/api/send", sendHandler(newSendDeps(send, client, media)))
+	mux.HandleFunc("/api/send/check", sendCheckHandler(send))
 
 	// Handler for downloading media
 	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
@@ -971,7 +885,7 @@ func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageSto
 
 	// Handler for the monitoring allowlist (see monitor.go)
 	mux.HandleFunc("/api/monitor", monitorHandler(messageStore))
-	mux.HandleFunc("/api/policy", policyHandler(messageStore))
+	mux.HandleFunc("/api/policy", policyHandler(messageStore, send))
 }
 
 func main() {
@@ -997,6 +911,7 @@ func run() int {
 		appLog.Warn("rest_non_loopback_bind")
 	}
 	logSyncPolicy(cfg.Policy)
+	logSendPolicy(cfg.Send)
 
 	// SIGINT/SIGTERM start the graceful shutdown (also during pairing).
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

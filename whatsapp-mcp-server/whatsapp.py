@@ -15,6 +15,7 @@ import bridge_client
 import media_files
 import privacy
 import regex_guard
+import send_guard
 from app_logging import log_event
 from config import resolve_messages_db_path
 
@@ -672,13 +673,17 @@ UNKNOWN_DELIVERY = (
 
 
 def _send_result(response) -> Tuple[bool, str]:
-    """Interpret /api/send. HTTP 504 / status "unknown" means: possibly delivered."""
+    """Interpret /api/send. HTTP 504 / status "unknown" means: possibly delivered.
+    HTTP 403 "denied" and 400 "invalid_recipient" mean: definitely not sent."""
     try:
         result = response.json()
     except ValueError:
         result = {}
     if not isinstance(result, dict):
         result = {}
+    refused = send_guard.refusal(response.status_code, result)
+    if refused:
+        return False, refused
     if response.status_code == 200:
         return result.get("success", False), result.get("message", "Unknown response")
     if response.status_code == 504 or result.get("status") == "unknown":
@@ -749,6 +754,11 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not media_path:
             return False, "Media path must be provided"
         
+        # The bridge decides; the file is not touched for a refused recipient.
+        refused = send_guard.precheck_recipient(recipient)
+        if refused:
+            return False, refused
+
         # Only regular files inside WHATSAPP_MEDIA_UPLOAD_DIR (re-checked by the bridge)
         try:
             checked_path = media_files.check_upload(media_path)
@@ -780,6 +790,11 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not media_path:
             return False, "Media path must be provided"
         
+        # Neither the file nor ffmpeg is touched for a refused recipient.
+        refused = send_guard.precheck_recipient(recipient)
+        if refused:
+            return False, refused
+
         # Non-.ogg input is converted into a temporary 0600 file in the upload
         # directory, which is removed after the bridge call (also on errors).
         try:

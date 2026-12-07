@@ -23,14 +23,18 @@ ENV_ALLOW_MONITOR_WRITE = "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE"
 ENV_TOOL_GROUPS = "WHATSAPP_MCP_TOOL_GROUPS"
 
 SYNC_MODES = ("none", "allowlist", "all")
+# WHATSAPP_SEND_MODE is configured on the bridge only; the MCP server reads it
+# from GET /api/policy to decide whether send tools are offered.
+SEND_MODES = ("none", "allowlist", "all")
 TOOL_GROUP_NAMES = ("read", "send", "media", "admin")
 # Groups whose tools call the bridge REST API and therefore need the token.
 # "read" needs it too: every data access first verifies GET /api/policy.
 BRIDGE_TOOL_GROUPS = frozenset(TOOL_GROUP_NAMES)
 
 # Must match policySemanticsVersion and the fingerprint definition in
-# whatsapp-bridge/sync_policy.go.
-POLICY_VERSION = 1
+# whatsapp-bridge/sync_policy.go. Version 2 added send_mode and
+# send_allowlist_fingerprint (whatsapp-bridge/send_policy.go).
+POLICY_VERSION = 2
 _ALLOWLIST_FINGERPRINT_DOMAIN = "whatsapp-mcp/chat-allowlist/v1\n"
 
 # Mirrors parseChatJID in whatsapp-bridge/sync_policy.go (shared test vectors

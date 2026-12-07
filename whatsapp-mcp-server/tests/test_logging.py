@@ -375,11 +375,11 @@ class UnclearSendTests(unittest.TestCase):
                     requests.ConnectionError("connection reset during response")):
             for send in self.sends():
                 with self.subTest(exc=type(exc).__name__), \
-                        mock.patch.object(requests.Session, "request", autospec=True, side_effect=exc) as req:
+                        mock.patch.object(requests.Session, "request", autospec=True, side_effect=fakes.session_router(exc)) as req:
                     success, message = send()
                 self.assertFalse(success)
                 self.assertEqual(message, whatsapp.UNKNOWN_DELIVERY)
-                self.assertEqual(req.call_count, 1, "an unclear send must never be retried")
+                self.assertEqual(len(fakes.send_calls(req)), 1, "an unclear send must never be retried")
 
     def test_connect_failure_is_definitely_not_sent(self):
         with mock.patch.object(requests.Session, "request", autospec=True, side_effect=requests.ConnectTimeout("x")) as req:

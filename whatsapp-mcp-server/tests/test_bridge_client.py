@@ -146,30 +146,31 @@ class MockedRequestTests(BridgeTestCase):
             media.write_bytes(b"x")
             voice = Path(tmp) / "voice.ogg"
             voice.write_bytes(b"OggS")
+            send = [("POST", "/api/send")]
+            checked_send = [("POST", "/api/send/check"), ("POST", "/api/send")]
             calls = [
-                ("POST", "/api/send", lambda: whatsapp.send_message("123", "hi")),
-                ("POST", "/api/send", lambda: whatsapp.send_message("123", "hi", "opt", "list", "ABC")),
-                ("POST", "/api/send", lambda: whatsapp.send_file("123", str(media))),
-                ("POST", "/api/send", lambda: whatsapp.send_audio_message("123", str(voice))),
-                ("POST", "/api/download",
+                (send, lambda: whatsapp.send_message("123", "hi")),
+                (send, lambda: whatsapp.send_message("123", "hi", "opt", "list", "ABC")),
+                (checked_send, lambda: whatsapp.send_file("123", str(media))),
+                (checked_send, lambda: whatsapp.send_audio_message("123", str(voice))),
+                ([("POST", "/api/download")],
                  lambda: self.with_verified_policy(whatsapp.download_media, "id", "123@s.whatsapp.net")),
-                ("POST", "/api/monitor", lambda: whatsapp.monitor_chat("123", "label")),
-                ("DELETE", "/api/monitor", lambda: whatsapp.unmonitor_chat("123")),
-                ("GET", "/api/monitor", lambda: whatsapp.list_monitored_chats()),
+                ([("POST", "/api/monitor")], lambda: whatsapp.monitor_chat("123", "label")),
+                ([("DELETE", "/api/monitor")], lambda: whatsapp.unmonitor_chat("123")),
+                ([("GET", "/api/monitor")], lambda: whatsapp.list_monitored_chats()),
             ]
-            for method, path, call in calls:
-                with self.subTest(method=method, path=path):
+            for expected, call in calls:
+                with self.subTest(calls=expected):
                     with mock.patch.object(requests.Session, "request", autospec=True,
-                                           return_value=self.ok_response()) as req:
+                                           side_effect=fakes.session_router(self.ok_response())) as req:
                         with mock.patch("builtins.print"):
                             call()
-                    self.assertEqual(req.call_count, 1)
-                    _, got_method, got_url = req.call_args.args
-                    self.assertEqual(got_method, method)
-                    self.assertEqual(got_url, "http://127.0.0.1:8080" + path)
-                    self.assertEqual(req.call_args.kwargs["headers"]["Authorization"], f"Bearer {self.token}")
-                    self.assertFalse(req.call_args.kwargs["allow_redirects"])
-                    self.assertIsNotNone(req.call_args.kwargs["timeout"])
+                    self.assertEqual([(c.args[1], c.args[2]) for c in req.call_args_list],
+                                     [(m, "http://127.0.0.1:8080" + p) for m, p in expected])
+                    for c in req.call_args_list:
+                        self.assertEqual(c.kwargs["headers"]["Authorization"], f"Bearer {self.token}")
+                        self.assertFalse(c.kwargs["allow_redirects"])
+                        self.assertIsNotNone(c.kwargs["timeout"])
 
     def test_disallowed_path_is_rejected_without_request(self):
         with mock.patch.object(requests.Session, "request", autospec=True) as req:

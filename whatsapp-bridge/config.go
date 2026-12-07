@@ -26,6 +26,7 @@ type Config struct {
 	Port   int
 	Token  string
 	Policy SyncPolicy
+	Send   SendPolicy
 	Dirs   RuntimeDirs
 	Limits Limits
 	Log    LogConfig
@@ -43,8 +44,8 @@ func (c Config) IsLoopback() bool {
 
 // String never includes the token, so a Config can be logged safely.
 func (c Config) String() string {
-	return fmt.Sprintf("Config{Host:%s Port:%d Token:[REDACTED] SyncMode:%s StaticAllowlist:%d entries MonitorWrite:%t}",
-		c.Host, c.Port, c.Policy.Mode, c.Policy.StaticCount(), c.Policy.AllowMonitorWrite)
+	return fmt.Sprintf("Config{Host:%s Port:%d Token:[REDACTED] SyncMode:%s StaticAllowlist:%d entries MonitorWrite:%t SendMode:%s SendAllowlist:%d entries}",
+		c.Host, c.Port, c.Policy.Mode, c.Policy.StaticCount(), c.Policy.AllowMonitorWrite, c.Send.EffectiveMode(), c.Send.AllowlistCount())
 }
 
 // RFC 6750 b64token. Hex and base64 tokens (e.g. openssl rand) both match.
@@ -92,6 +93,13 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	cfg.Policy = policy
+
+	if cfg.Send, err = loadSendPolicy(getenv); err != nil {
+		return Config{}, err
+	}
+	if cfg.Send.Mode == SendModeAll && !cfg.IsLoopback() {
+		return Config{}, fmt.Errorf("%s=all is only allowed with a loopback %s", envSendMode, envBridgeHost)
+	}
 
 	if cfg.Dirs, err = loadRuntimeDirs(getenv); err != nil {
 		return Config{}, err

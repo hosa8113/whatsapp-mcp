@@ -411,7 +411,7 @@
       "allowed": false
     }
   ],
-  "policy_version": 1,
+  "policy_version": 2,
   "fingerprint_definition": "sha256:hex(SHA-256(\"whatsapp-mcp/chat-allowlist/v1\\n\" + join(sort_bytewise(unique(static JIDs)), \"\\n\")))",
   "fingerprints": [
     {

@@ -18,6 +18,7 @@ Here's an example of what you can do when it's connected to Claude.
 - **Updated to the current whatsmeow `context.Context` API** — the bridge code was adapted to the breaking API changes introduced upstream, so it builds cleanly against recent whatsmeow versions.
 - **Dependency refresh** — transitive dependencies (`libsignal`, `go.mau.fi/util`, `golang.org/x/*`, `go-sqlite3`, etc.) updated alongside whatsmeow.
 - **Deny-by-default chat storage** — nothing is stored unless `WHATSAPP_CHAT_SYNC_MODE` is set to `allowlist` or `all`; the same policy also filters every read tool. See [Chat storage policy](#chat-storage-policy).
+- **Deny-by-default sending** — the bridge sends nothing unless `WHATSAPP_SEND_MODE` is `allowlist` (only to listed recipients) or `all`. The check runs in the bridge for every client. See [Send policy](#send-policy).
 - **MCP tool groups** — no tools are offered unless enabled via `WHATSAPP_MCP_TOOL_GROUPS`.
 - **`wait_for_message` tool** — block until a new message matching given filters arrives (chat, sender, regex on content), with a timeout. Built for E2E test flows: send a message, then assert on the reply.
 
@@ -129,6 +130,8 @@ Both components are configured through environment variables. [`.env.example`](.
 | `WHATSAPP_CHAT_SYNC_MODE` | bridge + MCP server | no | `none` | `none`, `allowlist` or `all`. See [Chat storage policy](#chat-storage-policy). |
 | `WHATSAPP_CHAT_ALLOWLIST` | bridge + MCP server | no | empty | Comma-separated full chat JIDs for `allowlist` mode. Must be empty with `all`. |
 | `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE` | bridge + MCP server | no | `false` | `true` allows POST/DELETE on `/api/monitor` (within the static allowlist only). |
+| `WHATSAPP_SEND_MODE` | bridge | no | `none` | `none`, `allowlist` or `all`. See [Send policy](#send-policy). `all` only with a loopback `WHATSAPP_BRIDGE_HOST`. |
+| `WHATSAPP_SEND_ALLOWLIST` | bridge | no | empty | Comma-separated recipients for `allowlist` mode. Must be empty in the other modes. |
 | `WHATSAPP_MCP_TOOL_GROUPS` | MCP server | no | empty (no tools) | Comma-separated: `read`, `send`, `media`, `admin`. |
 | `WHATSAPP_STORE_DIR` | bridge | no | `store` | Session (`whatsapp.db`) and message database (`messages.db`). |
 | `WHATSAPP_MEDIA_DOWNLOAD_DIR` | bridge | no | `media/downloads` | Media downloaded from WhatsApp. |
@@ -230,7 +233,7 @@ Tools are grouped and **none is enabled by default**. Enable groups explicitly (
 | Group | Tools | Notes |
 |---|---|---|
 | `read` | `search_contacts`, `list_messages`, `list_chats`, `get_chat`, `get_direct_chat_by_contact`, `get_contact_chats`, `get_last_interaction`, `get_message_context`, `wait_for_message` | Read `messages.db` read-only, filtered by the chat storage policy. |
-| `send` | `send_message`, `send_file`, `send_audio_message` | Can send to **any** valid recipient (no recipient allowlist yet). |
+| `send` | `send_message`, `send_file`, `send_audio_message` | Only registered if the bridge reports `WHATSAPP_SEND_MODE` `allowlist` or `all`; the bridge checks every recipient. See [Send policy](#send-policy). |
 | `media` | `download_media` | Only for chats permitted by the storage policy. |
 | `admin` | `monitor_chat`, `unmonitor_chat`, `list_monitored_chats` | Writes additionally require `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE=true` on the bridge. |
 
@@ -277,7 +280,7 @@ Static vs. dynamic entries (`monitored_jids` table, `/api/monitor`, admin tools)
 - `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE=true`: effective set = static list **∩** dynamic entries. Only chats from the static list can be added (`403` otherwise). Removing the last entry stores nothing — never everything.
 - Neither the REST API nor MCP tools can change the sync mode, the static list or the write flag.
 
-Storing vs. sending: the storage policy is **not** a recipient allowlist. With the `send` group enabled, the MCP server can send to any valid recipient. Sending never changes the storage policy and does not make a chat readable. A recipient allowlist is planned (stage 09).
+Storing vs. sending: the storage policy is **not** a recipient allowlist, and the [send policy](#send-policy) does not permit storing or reading. The two lists are configured and checked independently. Sending never changes the storage policy and does not make a chat readable.
 
 Existing databases: rows stored under an earlier, more permissive configuration are not deleted, but they are hidden from all read tools and from `download_media` while they are outside the policy. Python opens `messages.db` read-only. **Upgrading changes the default behaviour**: without configuration nothing is stored and no tools are available.
 
@@ -334,6 +337,74 @@ You can send various media types to your WhatsApp contacts:
 
 By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media into the download directory and then returns the file path which can be then opened or passed to another tool. Files to *send* must be placed in the upload directory (`WHATSAPP_MEDIA_UPLOAD_DIR`); downloaded files are not sendable unless you copy them there.
 
+## Send policy
+
+The bridge decides for **every** `POST /api/send`, whichever client calls it (MCP server, another MCP client, `curl`), whether a message may be sent. Deny by default: without configuration nothing is sent.
+
+| `WHATSAPP_SEND_MODE` | Sending | `WHATSAPP_SEND_ALLOWLIST` |
+|---|---|---|
+| `none` (default) | nothing | must be empty |
+| `allowlist` | only to listed recipients; an **empty list allows nobody** | recipients, comma-separated |
+| `all` | to every valid recipient — every holder of the bridge token can send in your name. Only allowed with a loopback `WHATSAPP_BRIDGE_HOST`; a warning is logged at startup. | must be empty |
+
+A non-empty list with `none` or `all` is rejected at startup instead of being silently ignored. Invalid entries stop the bridge before the session is opened; the error names the entry position (`entry #2`), never the value.
+
+**Recipients.** The same function normalizes the list entries and every request:
+
+| Form | Example (synthetic) | Canonical |
+|---|---|---|
+| International phone number, optional leading `+` | `10000000001`, `+10000000001` | `10000000001@s.whatsapp.net` |
+| Phone number JID | `10000000001@s.whatsapp.net` | unchanged |
+| LID | `100000000000001@lid` | unchanged |
+| Group | `120000000000000001@g.us` | unchanged |
+
+- Phone numbers are strings of 7–15 digits that start with the country code. A leading `+` is removed; nothing else is rewritten. Numbers starting with `0` (local numbers or the `00` prefix) are rejected; no country code is ever added.
+- Rejected: whitespace and control characters, wildcards, device JIDs (`…:1@s.whatsapp.net`), non-canonical JIDs, `@broadcast`, `status@broadcast`, `@newsletter` and every other server.
+- A phone number, the LID of the same person and a group are **different recipients**. Listing a person does not allow sending to groups they are in; a group must be listed itself. The bridge never resolves phone numbers to LIDs for this decision.
+- Duplicates (e.g. `+10000000001` and `10000000001@s.whatsapp.net`) are merged.
+
+**Order in the bridge:** authentication → bounded body decoding → syntax checks → recipient normalization → send policy → media slot, reading the upload file, media upload, `SendMessage`. A refused request never opens a file, never uploads and never reaches WhatsApp. `reply_id` and `context_id` cannot change the recipient that is checked. WhatsApp protocol traffic (receipts, key exchange, keepalive) is not application sending and is not affected; `none` does not prevent connecting.
+
+**Responses of `/api/send`:**
+
+| HTTP | `status` | `error` | Meaning |
+|---|---|---|---|
+| 200 | `sent` | – | handed to WhatsApp |
+| 400 | `failed` | `invalid_recipient` | recipient not valid; not sent |
+| 403 | `denied` | `send_disabled` / `recipient_not_allowed` | refused by the send policy; **definitely not sent** |
+| 500 | `failed` | – | definitely not sent (e.g. not connected) |
+| 504 | `unknown` | – | may have been delivered; do not resend |
+
+Refusals are logged as `send_denied reason=<category>` without recipient, text or path. Nothing is retried.
+
+**MCP server.** The `send` tools are registered only if, at startup, `GET /api/policy` reports policy version 2 and `send_mode` `allowlist` or `all`. With `none`, an unreachable bridge or an invalid answer the server starts without send tools (`send_tools_disabled`); start the bridge first, then (re)connect the MCP server. Before `send_file` and `send_audio_message` open, validate or convert (ffmpeg) a local file, they ask `POST /api/send/check` (same normalization and decision, no side effects); a refusal or a failed check means *not sent*. This pre-check only avoids local work — the bridge's check on `/api/send` is the one that counts.
+
+**Client-side approval prompts are not a security boundary.** An MCP client's "ask before running this tool" setting is decided by the client: OpenCode, for example, accepts every request automatically with `session.permissions: "autoaccept"`. Restrict recipients in the bridge; use client permissions only as an additional `deny`.
+
+**Policy version 2.** `GET /api/policy` now also returns `send_mode` and `send_allowlist_fingerprint` (`sha256:` over `whatsapp-mcp/send-allowlist/v1\n` and the sorted canonical recipients; a different domain than the chat allowlist fingerprint; not logged). Bridge and MCP server must be updated together; mixed versions are not supported:
+
+| Bridge | MCP server | Behaviour |
+|---|---|---|
+| new | old | Read tools refused (unknown policy version). The old server still offers all send tools and runs ffmpeg locally before the bridge answers; the bridge refuses the send itself (`403`). |
+| old | new | Read tools refused, no send tools offered. **The old bridge does not know the send policy**: it ignores `WHATSAPP_SEND_MODE`/`WHATSAPP_SEND_ALLOWLIST` and sends to any recipient for every token holder (curl, other clients). |
+
+**Never keep running a bridge built before the send policy.** Only the bridge enforces it; a new MCP server cannot protect an old bridge.
+
+**Upgrading.** Existing installations send **nothing** after the update until `WHATSAPP_SEND_MODE` is set. `/api/send` answers recipients in the old, lenient formats (e.g. a JID with a device suffix) with `400 invalid_recipient`, and its success message no longer echoes the recipient.
+
+Examples (synthetic):
+
+```bash
+# Read-only installation: no sending at all (defaults)
+export WHATSAPP_SEND_MODE=none
+export WHATSAPP_MCP_TOOL_GROUPS=read
+
+# Sending to two explicitly allowed test recipients, no reading
+export WHATSAPP_SEND_MODE=allowlist
+export WHATSAPP_SEND_ALLOWLIST=10000000001,120000000000000001@g.us
+export WHATSAPP_MCP_TOOL_GROUPS=send
+```
+
 ## Logging, timeouts and operation
 
 ### Logging
@@ -384,7 +455,7 @@ A `requests` read timeout only limits each single wait for data — a response t
 
 ### Unclear message delivery
 
-Once the bridge has handed a message to WhatsApp, a timeout or cancellation does not mean the message was not delivered. `/api/send` returns `status` `sent` (200), `failed` (500, e.g. not connected, upload failed, rejected by the server) or **`unknown` (504)**. The MCP tools report *"Delivery status unknown … may have been delivered. Do not resend automatically"* for `unknown`, for a read/total timeout and for a connection that broke after the request was sent; only a failed connection attempt is reported as *not sent*. **Nothing is ever retried automatically** — neither by the bridge nor by the MCP server.
+Once the bridge has handed a message to WhatsApp, a timeout or cancellation does not mean the message was not delivered. `/api/send` returns `status` `sent` (200), `failed` (500, e.g. not connected, upload failed, rejected by the server), `denied` (403, refused by the [send policy](#send-policy), definitely not sent) or **`unknown` (504)**. The MCP tools report *"Delivery status unknown … may have been delivered. Do not resend automatically"* for `unknown`, for a read/total timeout and for a connection that broke after the request was sent; only a failed connection attempt is reported as *not sent*. **Nothing is ever retried automatically** — neither by the bridge nor by the MCP server.
 
 ### `wait_for_message` limits
 

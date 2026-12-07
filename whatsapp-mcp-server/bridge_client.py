@@ -40,11 +40,11 @@ class BridgeTimeouts:
 DEFAULT_TIMEOUT = BridgeTimeouts(connect=5.0, read=75.0, total=80.0)
 # Media upload/download; the bridge's own media deadline is 5 min.
 MEDIA_TIMEOUT = BridgeTimeouts(connect=5.0, read=320.0, total=330.0)
-# The policy check precedes every data access, so it must fail fast.
+# The policy and send checks precede data access and media processing, so they must fail fast.
 POLICY_TIMEOUT = BridgeTimeouts(connect=2.0, read=5.0, total=8.0)
 
 MAX_RESPONSE_BYTES = 1 << 20
-ALLOWED_PATHS = frozenset({"/api/send", "/api/download", "/api/monitor", "/api/policy"})
+ALLOWED_PATHS = frozenset({"/api/send", "/api/send/check", "/api/download", "/api/monitor", "/api/policy"})
 
 _settings: Optional[BridgeSettings] = None
 

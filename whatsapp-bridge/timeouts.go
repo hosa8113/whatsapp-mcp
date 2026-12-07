@@ -36,13 +36,15 @@ func dbContext() (context.Context, context.CancelFunc) {
 }
 
 // sendOutcome is the result of a send attempt. "unknown" means the message
-// may have been delivered and must not be resent automatically.
+// may have been delivered and must not be resent automatically. "denied"
+// means the send policy refused it before anything was read or sent.
 type sendOutcome string
 
 const (
 	sendSent    sendOutcome = "sent"
 	sendFailed  sendOutcome = "failed"
 	sendUnknown sendOutcome = "unknown"
+	sendDenied  sendOutcome = "denied"
 )
 
 // classifySendError classifies an error returned by SendMessage. Timeouts
@@ -62,6 +64,8 @@ func sendStatusCode(o sendOutcome) int {
 		return 200
 	case sendUnknown:
 		return 504
+	case sendDenied:
+		return 403
 	default:
 		return 500
 	}

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 import bridge_client
-from config import POLICY_VERSION, SYNC_MODES, SyncPolicy, load_sync_policy
+from config import POLICY_VERSION, SEND_MODES, SYNC_MODES, SyncPolicy, load_sync_policy
 
 _FILTERED_VIEWS = ("messages", "chats")
 
@@ -88,6 +88,8 @@ def verify_bridge_policy(policy: Optional[SyncPolicy] = None) -> SyncPolicy:
         or mode not in SYNC_MODES
         or type(write) is not bool
         or not isinstance(fingerprint, str)
+        or remote.get("send_mode") not in SEND_MODES
+        or not isinstance(remote.get("send_allowlist_fingerprint"), str)
     ):
         raise PolicyVerificationError("bridge policy could not be verified (invalid response)")
     if version != POLICY_VERSION:

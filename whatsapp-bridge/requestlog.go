@@ -18,10 +18,11 @@ var requestIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // routeNames are the only path values that are logged; other paths are
 // logged as "unknown" (never the raw URL or query).
 var routeNames = map[string]string{
-	"/api/send":     "send",
-	"/api/download": "download",
-	"/api/monitor":  "monitor",
-	"/api/policy":   "policy",
+	"/api/send":       "send",
+	"/api/send/check": "send_check",
+	"/api/download":   "download",
+	"/api/monitor":    "monitor",
+	"/api/policy":     "policy",
 }
 
 var loggedMethods = map[string]bool{

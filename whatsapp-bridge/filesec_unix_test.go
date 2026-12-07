@@ -489,7 +489,7 @@ func TestSendEndpointEnforcesUploadRules(t *testing.T) {
 
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, rt.media)
+	registerRESTRoutes(mux, nil, s, rt.media, SendPolicy{Mode: SendModeAll})
 	api := &apiClient{t: t, handler: requireBearerToken(token, limitRequestBody(defaultMaxRequestBytes, mux)), token: token}
 
 	cases := map[string]int{
@@ -524,7 +524,7 @@ func TestDownloadEndpointRejectsOversizedMediaBeforeDownload(t *testing.T) {
 	}
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, rt.media) // nil client: a real download attempt would panic
+	registerRESTRoutes(mux, nil, s, rt.media, SendPolicy{}) // nil client: a real download attempt would panic
 	api := &apiClient{t: t, handler: requireBearerToken(token, mux), token: token}
 	rec := api.do(http.MethodPost, "/api/download", `{"message_id":"BIG1","chat_jid":"`+chatA+`"}`, true)
 	if rec.Code != http.StatusRequestEntityTooLarge {

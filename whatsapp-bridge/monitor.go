@@ -64,9 +64,10 @@ func monitorHandler(messageStore *MessageStore) http.HandlerFunc {
 }
 
 // policyHandler serves GET /api/policy: a read-only description of the
-// storage policy that the MCP server compares with its own configuration.
+// storage policy that the MCP server compares with its own configuration,
+// and of the send policy that decides whether send tools are offered.
 // It contains no JIDs, names or message data.
-func policyHandler(messageStore *MessageStore) http.HandlerFunc {
+func policyHandler(messageStore *MessageStore, send SendPolicy) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -80,6 +81,8 @@ func policyHandler(messageStore *MessageStore) http.HandlerFunc {
 			"sync_mode":                    policy.Mode,
 			"monitor_write_enabled":        policy.AllowMonitorWrite,
 			"static_allowlist_fingerprint": policy.AllowlistFingerprint(),
+			"send_mode":                    send.EffectiveMode(),
+			"send_allowlist_fingerprint":   send.AllowlistFingerprint(),
 		})
 	}
 }

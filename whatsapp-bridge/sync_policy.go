@@ -86,8 +86,9 @@ func (p SyncPolicy) StaticCount() int {
 
 // policySemanticsVersion must be increased whenever the meaning of the policy
 // fields or the fingerprint changes. The MCP server refuses data access on a
-// version it does not know.
-const policySemanticsVersion = 1
+// version it does not know. Version 2 added send_mode and
+// send_allowlist_fingerprint (see send_policy.go).
+const policySemanticsVersion = 2
 
 const allowlistFingerprintDomain = "whatsapp-mcp/chat-allowlist/v1\n"
 

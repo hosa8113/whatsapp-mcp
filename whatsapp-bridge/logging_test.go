@@ -348,7 +348,7 @@ func TestNoConfidentialDataInLogsOnAnyLevel(t *testing.T) {
 			token := newTestToken(t)
 			media := newTestMediaDirs(t)
 			mux := http.NewServeMux()
-			registerRESTRoutes(mux, nil, s, media)
+			registerRESTRoutes(mux, nil, s, media, SendPolicy{Mode: SendModeAll})
 			h := newRESTServer(Config{Token: token, Limits: Limits{MaxRequestBytes: 4096}}, mux).Handler
 			calls := []struct {
 				method, target, body string
@@ -586,9 +586,13 @@ func TestNoAutomaticSendRetry(t *testing.T) {
 // Send and download must derive a deadline from the request context, so
 // that client disconnects and shutdown cancel them and they cannot run forever.
 func TestHandlersUseRequestDeadlines(t *testing.T) {
-	src, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatal(err)
+	var src []byte
+	for _, name := range []string{"main.go", "send_handler.go"} {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src = append(src, b...)
 	}
 	if n := strings.Count(string(src), "context.WithTimeout(r.Context(), "); n != 2 {
 		t.Fatalf("expected 2 request-scoped deadlines (send, download), found %d", n)
@@ -603,7 +607,7 @@ func TestHandlersUseRequestDeadlines(t *testing.T) {
 func TestSendHandlerUsesRequestContextAndReportsOutcome(t *testing.T) {
 	s := newTestStore(t, map[string]string{})
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t))
+	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t), SendPolicy{Mode: SendModeAll})
 	token := newTestToken(t)
 	h := newRESTServer(Config{Token: token}, mux).Handler
 	req := httptest.NewRequest(http.MethodPost, "/api/send", strings.NewReader(`{"recipient":"10000000009","message":"x"}`))
@@ -684,7 +688,7 @@ func TestMediaConcurrencyLimit(t *testing.T) {
 	}
 	s := newTestStore(t, map[string]string{envChatSyncMode: "all"})
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, media)
+	registerRESTRoutes(mux, nil, s, media, SendPolicy{Mode: SendModeAll})
 	token := newTestToken(t)
 	h := newRESTServer(Config{Token: token}, mux).Handler
 	for _, c := range []struct{ path, body string }{

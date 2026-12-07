@@ -7,6 +7,7 @@ from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 import bridge_client
 import privacy
+import send_guard
 from app_logging import configure_logging, log_event
 from config import (
     BRIDGE_TOOL_GROUPS,
@@ -399,6 +400,17 @@ def build_server(groups) -> FastMCP:
     return server
 
 
+def effective_groups(groups) -> tuple:
+    """Drop the send group unless the bridge reports send_mode allowlist/all.
+
+    Fail closed: an unreachable bridge or an unverifiable policy registers no
+    send tools. The bridge still checks every single recipient.
+    """
+    if "send" in groups and not send_guard.send_tools_enabled():
+        return tuple(g for g in groups if g != "send")
+    return tuple(groups)
+
+
 if __name__ == "__main__":
     # Files created by this process (temporary audio) are private
     os.umask(0o077)
@@ -418,6 +430,7 @@ if __name__ == "__main__":
         print(f"Configuration error: {e}", file=sys.stderr)
         sys.exit(2)
 
+    groups = effective_groups(groups)
     mcp = build_server(groups)
     log_event(
         logging.INFO, "mcp_server_starting", tool_groups=",".join(groups) or "none",

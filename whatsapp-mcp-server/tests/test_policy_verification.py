@@ -97,7 +97,8 @@ class PolicyMatchTests(PolicyTestCase):
                 policy = load_sync_policy(case["env"])
                 body = {"success": True, "policy_version": VECTORS["policy_version"], "sync_mode": policy.mode,
                         "monitor_write_enabled": policy.allow_monitor_write,
-                        "static_allowlist_fingerprint": case["fingerprint"]}
+                        "static_allowlist_fingerprint": case["fingerprint"],
+                        "send_mode": "none", "send_allowlist_fingerprint": fakes.EMPTY_SEND_ALLOWLIST_FINGERPRINT}
                 with RecordingServer(fakes.json_responder(body)) as bridge:
                     self.use_bridge(bridge.url)
                     self.assertIs(privacy.verify_bridge_policy(policy), policy)
