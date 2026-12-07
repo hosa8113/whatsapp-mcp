@@ -1,6 +1,9 @@
-"""Test doubles for the bridge policy endpoint."""
+"""Test doubles for the bridge policy endpoint and bridge responses."""
 
+import io
 import json
+
+import requests
 
 import privacy
 from config import POLICY_VERSION
@@ -16,6 +19,17 @@ def policy_response(policy, **overrides) -> dict:
     }
     body.update(overrides)
     return body
+
+
+def response(status: int = 200, body=None) -> requests.Response:
+    """A real requests.Response with a readable body (works with streaming reads)."""
+    if body is None:
+        body = {"success": True, "message": "ok", "path": "/tmp/x"}
+    resp = requests.Response()
+    resp.status_code = status
+    resp.raw = io.BytesIO(json.dumps(body).encode())
+    resp.headers["Content-Type"] = "application/json"
+    return resp
 
 
 def matching_bridge_policy() -> dict:

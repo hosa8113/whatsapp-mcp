@@ -176,6 +176,78 @@ class StdioProtocolTests(unittest.TestCase):
             self.assertNotIn("Synthetic A", text)
             self.assertNotIn(synthetic_db.CHAT_A, text)
 
+    def test_debug_logging_keeps_stdout_pure_jsonrpc(self):
+        """Raw JSON-RPC over stdio with WHATSAPP_LOG_LEVEL=DEBUG: stdout must only carry
+        protocol messages; logs go to stderr as valid JSON without private data."""
+        import queue
+        import subprocess
+        import threading
+
+        token = secrets.token_hex(32)
+        upload = tempfile.TemporaryDirectory()
+        self.addCleanup(upload.cleanup)
+        marker = "SYNTHETIC-DEBUG-MARKER"
+        with RecordingServer(fakes.json_responder(self.go_verified_policy_body())) as bridge:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")}
+            env.update({
+                "WHATSAPP_MCP_TOOL_GROUPS": "read,send,media,admin", "WHATSAPP_BRIDGE_TOKEN": token,
+                "WHATSAPP_BRIDGE_URL": bridge.url, "WHATSAPP_MESSAGES_DB": self.db,
+                "WHATSAPP_CHAT_SYNC_MODE": "allowlist", "WHATSAPP_CHAT_ALLOWLIST": synthetic_db.CHAT_A,
+                "WHATSAPP_MEDIA_UPLOAD_DIR": upload.name,
+                "WHATSAPP_LOG_LEVEL": "DEBUG", "WHATSAPP_LOG_FORMAT": "json",
+            })
+            proc = subprocess.Popen([sys.executable, "-B", "main.py"], cwd=SERVER_DIR, env=env, text=True,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            lines: "queue.Queue[str]" = queue.Queue()
+            threading.Thread(target=lambda: [lines.put(l) for l in proc.stdout], daemon=True).start()
+            requests_ = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_chats", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "get_message_context", "arguments": {"message_id": "B1"}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "send_message", "arguments": {"recipient": "10000000009", "message": marker}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "send_file", "arguments": {"recipient": "10000000009", "media_path": "/synthetic/" + marker}}},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "wait_for_message", "arguments": {"timeout_seconds": -1}}},
+            ]
+            stdout_lines, answered = [], set()
+            try:
+                for msg in requests_:
+                    proc.stdin.write(json.dumps(msg) + "\n")
+                    proc.stdin.flush()
+                    if "id" not in msg:
+                        continue
+                    while msg["id"] not in answered:
+                        line = lines.get(timeout=30)
+                        stdout_lines.append(line)
+                        parsed = json.loads(line)
+                        if "id" in parsed:
+                            answered.add(parsed["id"])
+            finally:
+                proc.kill()
+                proc.wait(timeout=10)
+                stderr = proc.stderr.read()
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    stream.close()
+
+        self.assertEqual(answered, {1, 2, 3, 4, 5, 6, 7, 8})
+        for line in stdout_lines:
+            self.assertEqual(json.loads(line).get("jsonrpc"), "2.0", f"non-protocol output on stdout: {line!r}")
+        log_lines = [l for l in stderr.splitlines() if l.strip()]
+        self.assertTrue(log_lines)
+        events = set()
+        for line in log_lines:
+            entry = json.loads(line)  # every stderr line is a JSON log entry
+            events.add(entry["event"])
+            self.assertEqual(entry["component"], "mcp-server")
+        self.assertIn("mcp_server_starting", events)
+        self.assertIn("bridge_request", events)
+        self.assertIn("library_log", events, "DEBUG must include (sanitised) SDK logs")
+        for secret in (marker, token, synthetic_db.SECRET_B, synthetic_db.CHAT_A, "Synthetic A", "Traceback"):
+            self.assertNotIn(secret, stderr)
+
     def test_default_session_has_no_tools(self):
         with RecordingServer() as bridge:
             env_groups = ""

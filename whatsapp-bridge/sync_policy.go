@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"go.mau.fi/whatsmeow/types"
-	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 const (
@@ -184,17 +183,17 @@ func parseChatJID(raw string) (string, error) {
 }
 
 // logSyncPolicy prints the active storage policy without any JIDs.
-func logSyncPolicy(logger waLog.Logger, p SyncPolicy) {
+func logSyncPolicy(p SyncPolicy) {
 	switch p.Mode {
 	case SyncModeAll:
-		logger.Warnf("PRIVACY NOTICE: %s=all - every message WhatsApp delivers to this device, including history sync, is stored in messages.db and readable through the MCP read tools", envChatSyncMode)
+		appLog.Warn("privacy_notice_sync_all", "detail", "every message WhatsApp delivers to this device, including history sync, is stored in messages.db and readable through the MCP read tools")
 	case SyncModeAllowlist:
-		logger.Infof("Chat sync mode: allowlist (%d static entries, dynamic monitoring writes enabled: %t)", p.StaticCount(), p.AllowMonitorWrite)
+		appLog.Info("sync_policy", "mode", string(p.Mode), "static_entries", p.StaticCount(), "monitor_write", p.AllowMonitorWrite)
 		if p.StaticCount() == 0 {
-			logger.Warnf("%s is empty - no messages will be stored", envChatAllowlist)
+			appLog.Warn("sync_allowlist_empty")
 		}
 	default:
-		logger.Infof("Chat sync mode: none - no messages are stored (WhatsApp still delivers them to the session)")
+		appLog.Info("sync_policy", "mode", string(p.Mode))
 	}
 }
 

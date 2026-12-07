@@ -19,6 +19,7 @@ import audio
 import bridge_client
 import media_files
 import whatsapp
+from tests import fakes
 from media_files import FORBIDDEN, NOT_ALLOWED, NOT_FOUND, TOO_LARGE, MediaFileError
 
 MARKER = b"SYNTHETIC-SECRET-CONTENT"
@@ -69,11 +70,8 @@ class MediaTestCase(unittest.TestCase):
         self.assertNotIn(str(self.base), str(ctx.exception))
 
     def bridge_mock(self):
-        resp = mock.Mock(spec=requests.Response)
-        resp.status_code = 200
-        resp.is_redirect = False
-        resp.json.return_value = {"success": True, "message": "ok"}
-        return mock.patch.object(requests.Session, "request", autospec=True, return_value=resp)
+        return mock.patch.object(requests.Session, "request", autospec=True,
+                                 side_effect=lambda *a, **k: fakes.response(200, {"success": True, "message": "ok"}))
 
 
 class UploadPathTests(MediaTestCase):
@@ -195,9 +193,7 @@ class AudioConversionTests(MediaTestCase):
             st = path.lstat()
             seen.update(parent=path.parent, mode=stat.S_IMODE(st.st_mode), regular=stat.S_ISREG(st.st_mode),
                         magic=path.read_bytes()[:4], name=path.name)
-            resp = mock.Mock(spec=requests.Response, status_code=200, is_redirect=False)
-            resp.json.return_value = {"success": True, "message": "ok"}
-            return resp
+            return fakes.response(200, {"success": True, "message": "ok"})
 
         with mock.patch.object(requests.Session, "request", autospec=True, side_effect=inspect):
             success, _ = whatsapp.send_audio_message("10000000009", "voice.wav")

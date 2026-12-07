@@ -28,6 +28,7 @@ type Config struct {
 	Policy SyncPolicy
 	Dirs   RuntimeDirs
 	Limits Limits
+	Log    LogConfig
 }
 
 // Addr returns the listen address in host:port form (IPv6-safe).
@@ -96,6 +97,9 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.Limits, err = loadLimits(getenv); err != nil {
+		return Config{}, err
+	}
+	if cfg.Log, err = loadLogConfig(getenv); err != nil {
 		return Config{}, err
 	}
 

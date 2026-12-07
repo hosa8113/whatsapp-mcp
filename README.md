@@ -65,7 +65,7 @@ This fork will receive improvements over time. Planned and candidate items are t
 
    By default the bridge stores no messages (`WHATSAPP_CHAT_SYNC_MODE=none`); see [Chat storage policy](#chat-storage-policy) to opt in.
 
-   The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
+   The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate. The QR code is only shown in an interactive terminal; afterwards the bridge can run without one (see [Pairing and headless operation](#pairing-and-headless-operation)).
 
    After approximately 20 days, you will might need to re-authenticate.
 
@@ -136,6 +136,10 @@ Both components are configured through environment variables. [`.env.example`](.
 | `WHATSAPP_BRIDGE_MAX_REQUEST_BYTES` | bridge | no | `524288` (512 KiB) | Max. REST request body (1 KiB – 16 MiB). |
 | `WHATSAPP_MEDIA_MAX_UPLOAD_BYTES` | bridge + MCP server | no | `67108864` (64 MiB) | Max. size of a file to send (1 B – 1 GiB). |
 | `WHATSAPP_MEDIA_MAX_DOWNLOAD_BYTES` | bridge | no | `67108864` (64 MiB) | Max. size of a downloaded media file (1 B – 1 GiB). |
+| `WHATSAPP_MEDIA_MAX_CONCURRENT` | bridge | no | `2` | Parallel media uploads/downloads (1–16); more requests get `503`. |
+| `WHATSAPP_LOG_LEVEL` | bridge + MCP server | no | `INFO` | `DEBUG`, `INFO`, `WARN` or `ERROR`. |
+| `WHATSAPP_LOG_FORMAT` | bridge + MCP server | no | `text` | `text` or `json` (one object per line). |
+| `WHATSAPP_LOG_TIMEZONE` | bridge + MCP server | no | `Europe/Zurich` | IANA time zone of the ISO-8601 timestamps. |
 
 The token is required by the bridge and by the MCP server as soon as any tool group is enabled (also `read`, because every data access first verifies the bridge policy). Without tool groups the MCP server starts without a token and offers no tools. Generate it with `openssl rand -hex 32` and use the same value for the bridge and the MCP server. Every REST request must carry it as `Authorization: Bearer <token>`; tokens in URLs, query parameters or request bodies are not accepted. The bridge validates its configuration before it opens the session database and exits with code 2 on errors.
 
@@ -297,7 +301,7 @@ A typical E2E assertion combines `send_message` with `wait_for_message` (groups 
 3. The tool returns the matching message, or a timeout error
 
 Notes:
-- `wait_for_message` only matches permitted messages that arrive *after* the call starts (it uses the database rowid as a baseline, so timestamp formats and timezones don't matter).
+- `wait_for_message` only matches permitted messages that arrive *after* the call starts (it uses the database rowid as a baseline, so timestamp formats and timezones don't matter). The maximum wait is 120 seconds; see [`wait_for_message` limits](#wait_for_message-limits).
 - *Caution:* automating a personal WhatsApp account is against WhatsApp's Terms of Service and bot-like traffic patterns can get a number banned. Use a dedicated test number and keep message volume low.
 
 ### Media Handling Features
@@ -318,6 +322,77 @@ You can send various media types to your WhatsApp contacts:
 
 By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media into the download directory and then returns the file path which can be then opened or passed to another tool. Files to *send* must be placed in the upload directory (`WHATSAPP_MEDIA_UPLOAD_DIR`); downloaded files are not sendable unless you copy them there.
 
+## Logging, timeouts and operation
+
+### Logging
+
+Both components log **only to stderr**, one event per line, with an ISO-8601 timestamp in `WHATSAPP_LOG_TIMEZONE` (default Europe/Zurich; the bridge embeds the time zone data, the MCP server falls back to UTC with a `log_timezone_fallback` warning if the system has no tzdata), the level, the component (`bridge` or `mcp-server`) and a stable `event` name. stdout is reserved: for the MCP server it carries the stdio protocol (a test verifies that even with `DEBUG` only JSON-RPC appears there), for the bridge only the interactive QR code.
+
+Privacy rules — on **no** level do logs contain message contents, phone numbers, contact or group names, chat JIDs, message IDs, session or key material, tokens or `Authorization` headers, request/response bodies, file names or paths, allowlist contents, policy fingerprints or QR data. Logs contain event names, counters, status codes, durations, byte counts, error *categories* (`timeout`, `canceled`, `not_connected`, `database_error`, …) and random request IDs. Exception texts, SQL errors and ffmpeg output are never logged (only the exception type). Values are escaped, so control characters cannot forge log lines. Tool *results* still contain the data the tool is authorised to return; that data is not logged in addition.
+
+Synthetic examples:
+
+```text
+time=2026-12-07T14:05:12.345+01:00 level=INFO component=bridge event=rest_request request_id=4f1c0d6e9a2b4c8d9e0f1a2b3c4d5e6f method=POST route=send status=200 duration_ms=812 auth_failed=false
+time=2026-12-07T14:05:13.001+01:00 level=WARN component=bridge event=rest_request request_id=0a1b2c3d4e5f60718293a4b5c6d7e8f9 method=GET route=unknown status=401 duration_ms=0 auth_failed=true
+```
+
+```json
+{"time":"2026-12-07T14:05:12.350+01:00","level":"INFO","component":"mcp-server","event":"bridge_request","request_id":"4f1c0d6e9a2b4c8d9e0f1a2b3c4d5e6f","method":"POST","route":"send","status":200,"duration_ms":815}
+{"time":"2026-12-07T14:06:00.120+01:00","level":"INFO","component":"bridge","event":"history_sync_complete","stored_messages":12,"failed_messages":0,"skipped_conversations":40}
+```
+
+**whatsmeow logs:** whatsmeow writes JIDs, message IDs, contact data and complete protocol nodes (on `DEBUG` the entire send/receive traffic) into its log arguments. The bridge therefore never logs library text: neither the arguments nor the format strings. A fixed list of diagnostically relevant library messages is mapped to own events (e.g. `whatsmeow_client_outdated`, `whatsmeow_temporary_ban`, `whatsmeow_session_invalidated`, `whatsmeow_stream_error`, `whatsmeow_keepalive_timeout`, `whatsmeow_decrypt_failed`); every other library message becomes `library_log` with only module and level. A test verifies that each mapped message still exists after a whatsmeow update. The MCP SDK's own log records are reduced to `library_log` with the logger name (and exception type) in the same way.
+
+**Request IDs:** the MCP server sends a random 128-bit `X-Request-ID` (32 hex characters) with every bridge call. The bridge accepts IDs of 16–64 characters `[A-Za-z0-9-]` (one header only), otherwise generates its own, returns it in the response header and logs it with method, registered route name, status and duration — never the URL, query or body. Failed authentication is logged as `status=401 auth_failed=true` without any token data.
+
+### Timeouts
+
+| Operation | Limit | Where |
+|---|---|---|
+| Bridge HTTP: request headers / body / idle | 10 s / 30 s / 60 s | `http.Server` |
+| Bridge HTTP: write | 5 min 30 s | longer than the slowest handler deadline |
+| Send text / interactive reply | 60 s (context deadline) | bridge handler |
+| Send media incl. upload, download media | 5 min (context deadline) | bridge handler |
+| Group name lookup / contact lookup | 15 s / 5 s | bridge event handling |
+| Single SQLite statement (bridge) | 10 s, lock wait 5 s | `…Context` calls, `_busy_timeout` |
+| Waiting for the WhatsApp connection at start | 60 s | bridge start |
+| QR pairing | 3 min | bridge start |
+| Graceful shutdown | 15 s, then running operations are cancelled | bridge |
+| MCP → bridge, text/monitor | connect 5 s, read 75 s, **total 80 s** | `bridge_client.py` |
+| MCP → bridge, media | connect 5 s, read 320 s, **total 330 s** | `bridge_client.py` |
+| MCP → bridge, policy check | connect 2 s, read 5 s, **total 8 s** | `bridge_client.py` |
+| `wait_for_message` | 0 < timeout ≤ **120 s**; policy re-check every 5 s; poll every 0.5 s | MCP server |
+| `content_pattern` evaluation | 1 s per message (worker process is killed) | MCP server |
+| ffmpeg conversion | 120 s | MCP server |
+
+Bridge deadlines are context deadlines: they cancel the running whatsmeow or SQLite operation, not only the HTTP response, and a disconnecting client cancels them too. The deadline of whatsmeow's *connection* context also controls the lifetime of the connection, so only the *wait* for the initial connection is bounded.
+
+A `requests` read timeout only limits each single wait for data — a response that trickles in slowly would never trigger it. The MCP server therefore reads bridge responses incrementally against a **total** deadline and a 1 MiB size limit.
+
+### Unclear message delivery
+
+Once the bridge has handed a message to WhatsApp, a timeout or cancellation does not mean the message was not delivered. `/api/send` returns `status` `sent` (200), `failed` (500, e.g. not connected, upload failed, rejected by the server) or **`unknown` (504)**. The MCP tools report *"Delivery status unknown … may have been delivered. Do not resend automatically"* for `unknown`, for a read/total timeout and for a connection that broke after the request was sent; only a failed connection attempt is reported as *not sent*. **Nothing is ever retried automatically** — neither by the bridge nor by the MCP server.
+
+### `wait_for_message` limits
+
+`timeout_seconds` must be a number with 0 < value ≤ 120; other values (negative, zero, NaN, infinity, booleans, strings) are rejected before any bridge or database access. The wait is measured with a monotonic clock and includes the policy checks. While waiting the tool blocks the MCP server (the SDK runs tools in its event loop), which is why the maximum is limited.
+
+`content_pattern` (≤ 200 characters) is evaluated case-insensitively in a separate Python worker process (isolated mode, empty environment, no token) with a limit of 1 s per message; the length limit alone does not prevent catastrophic backtracking (`(a+)+$` takes seconds on 27 characters and hours on 40). If the limit is exceeded, the worker is killed and the call returns an error.
+
+### Media concurrency
+
+At most `WHATSAPP_MEDIA_MAX_CONCURRENT` (default 2) media uploads or downloads run in parallel; additional requests receive `503` immediately (no queueing). This bounds the bridge's memory for media to about 2 × 64 MiB. The MCP server runs tools one at a time, so at most one ffmpeg process exists. Not yet limited: the number of parallel text sends and REST connections in general (rate limiting is planned for stage 09).
+
+### Graceful shutdown
+
+On `SIGINT`/`SIGTERM` the bridge stops accepting requests, lets running requests finish for up to 15 s, then cancels remaining operations, closes the HTTP server, **disconnects** the WhatsApp socket and closes the databases. It never logs out: the linked device and the session stay valid. Leftover temporary download files (`.partial-*`) are removed at start and shutdown.
+
+### Pairing and headless operation
+
+- **Unpaired** device: the QR code is shown only if stdout is an interactive terminal (TTY). It is written to stdout, never to the logs. Without a terminal the bridge logs `pairing_requires_terminal` and exits with code 1 **before** connecting to WhatsApp. Pair once interactively, e.g. `go run .` in a terminal (later: `docker compose run --rm -it bridge`).
+- **Paired** device: the bridge starts without any terminal — suitable for Docker, systemd and automatic restarts. No QR code is shown, and stdout stays empty.
+
 ## Technical Details
 
 1. Claude sends requests to the Python MCP server
@@ -333,7 +408,7 @@ By default, just the metadata of the media is stored in the local database. The 
 
 ### Authentication Issues
 
-- **QR Code Not Displaying**: If the QR code doesn't appear, try restarting the authentication script. If issues persist, check if your terminal supports displaying QR codes.
+- **QR Code Not Displaying**: The QR code is only printed if stdout is an interactive terminal. If the bridge logs `pairing_requires_terminal`, start it once in a terminal (not with redirected output, not as a background service). If issues persist, check if your terminal supports displaying QR codes.
 - **WhatsApp Already Logged In**: If your session is already active, the Go bridge will automatically reconnect without showing a QR code.
 - **Device Limit Reached**: WhatsApp limits the number of linked devices. If you reach this limit, you'll need to remove an existing device from WhatsApp on your phone (Settings > Linked Devices).
 - **No Messages Loading**: After initial authentication, it can take several minutes for your message history to load, especially if you have many chats.

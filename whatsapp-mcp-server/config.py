@@ -229,6 +229,52 @@ def load_tool_groups(env: Optional[Mapping[str, str]] = None) -> Tuple[str, ...]
     return tuple(g for g in TOOL_GROUP_NAMES if g in groups)
 
 
+ENV_LOG_LEVEL = "WHATSAPP_LOG_LEVEL"
+ENV_LOG_FORMAT = "WHATSAPP_LOG_FORMAT"
+ENV_LOG_TIMEZONE = "WHATSAPP_LOG_TIMEZONE"
+DEFAULT_LOG_TIMEZONE = "Europe/Zurich"
+_LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
+
+
+@dataclass(frozen=True)
+class LogConfig:
+    level: int
+    json: bool
+    tz: object  # tzinfo
+    tz_name: str
+    tz_fallback: bool  # requested zone unavailable (no tzdata), UTC used
+
+
+def load_log_config(env: Optional[Mapping[str, str]] = None) -> LogConfig:
+    """Same values as the bridge: WHATSAPP_LOG_LEVEL DEBUG|INFO|WARN|ERROR,
+    WHATSAPP_LOG_FORMAT text|json, WHATSAPP_LOG_TIMEZONE (IANA, default Europe/Zurich)."""
+    import datetime
+    import zoneinfo
+
+    env = os.environ if env is None else env
+    level_raw = env.get(ENV_LOG_LEVEL, "") or "INFO"
+    if level_raw not in _LOG_LEVELS:
+        raise ConfigError(f"{ENV_LOG_LEVEL} must be one of: DEBUG, INFO, WARN, ERROR")
+    format_raw = env.get(ENV_LOG_FORMAT, "") or "text"
+    if format_raw not in ("text", "json"):
+        raise ConfigError(f"{ENV_LOG_FORMAT} must be text or json")
+
+    tz_name = env.get(ENV_LOG_TIMEZONE, "") or DEFAULT_LOG_TIMEZONE
+    if tz_name.lower() == "local" or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+)*", tz_name):
+        raise ConfigError(f"{ENV_LOG_TIMEZONE} must be an IANA time zone such as Europe/Zurich or UTC")
+    if tz_name == "UTC":
+        return LogConfig(_LOG_LEVELS[level_raw], format_raw == "json", datetime.timezone.utc, "UTC", False)
+    try:
+        tz = zoneinfo.ZoneInfo(tz_name)
+        return LogConfig(_LOG_LEVELS[level_raw], format_raw == "json", tz, tz_name, False)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        pass
+    # Without any tzdata on the system the zone cannot be checked: fall back to UTC.
+    if not zoneinfo.available_timezones():
+        return LogConfig(_LOG_LEVELS[level_raw], format_raw == "json", datetime.timezone.utc, "UTC", True)
+    raise ConfigError(f"{ENV_LOG_TIMEZONE} must be an IANA time zone such as Europe/Zurich or UTC")
+
+
 ENV_MEDIA_UPLOAD_DIR = "WHATSAPP_MEDIA_UPLOAD_DIR"
 ENV_MEDIA_MAX_UPLOAD_BYTES = "WHATSAPP_MEDIA_MAX_UPLOAD_BYTES"
 DEFAULT_MEDIA_UPLOAD_DIR = PROJECT_ROOT / "whatsapp-bridge" / "media" / "uploads"

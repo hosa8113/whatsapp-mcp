@@ -4,9 +4,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"log"
+	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // requireBearerToken wraps next so that every request must carry exactly one
@@ -53,13 +54,14 @@ func writeUnauthorized(w http.ResponseWriter) {
 func newRESTServer(cfg Config, mux *http.ServeMux) *http.Server {
 	return &http.Server{
 		Addr:              cfg.Addr(),
-		Handler:           requireBearerToken(cfg.Token, limitRequestBody(cfg.Limits.MaxRequestBytes, mux)),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		// Media uploads to WhatsApp happen inside the handler, so allow
-		// generous time for writing the response.
-		WriteTimeout:   10 * time.Minute,
-		IdleTimeout:    60 * time.Second,
-		MaxHeaderBytes: 64 << 10,
+		Handler:           logRequests(requireBearerToken(cfg.Token, limitRequestBody(cfg.Limits.MaxRequestBytes, mux))),
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    64 << 10,
+		// net/http error texts (e.g. recovered panics) may contain request
+		// data; only an event is logged.
+		ErrorLog: log.New(eventWriter{event: "http_server_error", level: slog.LevelError}, "", 0),
 	}
 }

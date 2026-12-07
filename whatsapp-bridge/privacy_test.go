@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,6 @@ import (
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -115,9 +115,9 @@ var allowlistAB = map[string]string{envChatSyncMode: "allowlist", envChatAllowli
 func TestNoneStoresNoMessagesOrMetadata(t *testing.T) {
 	s := newTestStore(t, map[string]string{envChatAllowlist: chatA})
 	for i, chat := range []string{chatA, chatB} {
-		handleMessage(nil, s, liveMessage(t, chat, i == 1, "LIVE"), waLog.Noop)
+		handleMessage(nil, s, liveMessage(t, chat, i == 1, "LIVE"))
 	}
-	handleHistorySync(testClient(), s, historyEvent(map[string]bool{chatA: false, chatB: true}), waLog.Noop)
+	handleHistorySync(testClient(), s, historyEvent(map[string]bool{chatA: false, chatB: true}))
 	if n := countRows(t, s, "SELECT COUNT(*) FROM messages"); n != 0 {
 		t.Fatalf("mode none stored %d messages", n)
 	}
@@ -129,9 +129,9 @@ func TestNoneStoresNoMessagesOrMetadata(t *testing.T) {
 func TestAllowlistStoresOnlyPermittedChats(t *testing.T) {
 	s := newTestStore(t, allowlistAB)
 	seedChatName(t, s, chatA)
-	handleMessage(nil, s, liveMessage(t, chatA, false, "LIVE1"), waLog.Noop)
-	handleMessage(nil, s, liveMessage(t, chatC, false, "LIVE2"), waLog.Noop)
-	handleMessage(nil, s, liveMessage(t, chatLIDA, false, "LIVE3"), waLog.Noop)
+	handleMessage(nil, s, liveMessage(t, chatA, false, "LIVE1"))
+	handleMessage(nil, s, liveMessage(t, chatC, false, "LIVE2"))
+	handleMessage(nil, s, liveMessage(t, chatLIDA, false, "LIVE3"))
 
 	if messageCount(t, s, chatA) != 1 {
 		t.Fatal("permitted chat was not stored")
@@ -147,8 +147,8 @@ func TestAllowlistStoresOnlyPermittedChats(t *testing.T) {
 func TestOwnOutgoingMessagesFollowPolicy(t *testing.T) {
 	s := newTestStore(t, allowlistAB)
 	seedChatName(t, s, chatA)
-	handleMessage(nil, s, liveMessage(t, chatC, true, "OUT1"), waLog.Noop)
-	handleMessage(nil, s, liveMessage(t, chatA, true, "OUT2"), waLog.Noop)
+	handleMessage(nil, s, liveMessage(t, chatC, true, "OUT1"))
+	handleMessage(nil, s, liveMessage(t, chatA, true, "OUT2"))
 	if messageCount(t, s, chatC) != 0 || chatCount(t, s, chatC) != 0 {
 		t.Fatal("own outgoing message bypassed the policy")
 	}
@@ -160,7 +160,7 @@ func TestOwnOutgoingMessagesFollowPolicy(t *testing.T) {
 func TestHistorySyncUsesSamePolicy(t *testing.T) {
 	s := newTestStore(t, allowlistAB)
 	seedChatName(t, s, chatA)
-	handleHistorySync(testClient(), s, historyEvent(map[string]bool{chatA: false, chatC: false, chatLIDA: true}), waLog.Noop)
+	handleHistorySync(testClient(), s, historyEvent(map[string]bool{chatA: false, chatC: false, chatLIDA: true}))
 	if messageCount(t, s, chatA) != 1 {
 		t.Fatal("permitted history conversation was not stored")
 	}
@@ -185,8 +185,8 @@ func TestEmptyAllowlistStoresNothing(t *testing.T) {
 	if err := s.AddMonitoredJID(chatA, "legacy"); err != nil {
 		t.Fatal(err)
 	}
-	handleMessage(nil, s, liveMessage(t, chatA, false, "LIVE"), waLog.Noop)
-	handleHistorySync(testClient(), s, historyEvent(map[string]bool{chatA: false}), waLog.Noop)
+	handleMessage(nil, s, liveMessage(t, chatA, false, "LIVE"))
+	handleHistorySync(testClient(), s, historyEvent(map[string]bool{chatA: false}))
 	if n := countRows(t, s, "SELECT COUNT(*) FROM messages"); n != 0 {
 		t.Fatalf("empty allowlist stored %d messages", n)
 	}
@@ -214,7 +214,7 @@ func TestDatabaseErrorDenies(t *testing.T) {
 	if s.ChatAllowed(chatA) {
 		t.Fatal("database error did not deny storage")
 	}
-	handleMessage(nil, s, liveMessage(t, chatA, false, "LIVE"), waLog.Noop) // must not panic or store
+	handleMessage(nil, s, liveMessage(t, chatA, false, "LIVE")) // must not panic or store
 }
 
 func TestUnknownJIDDenied(t *testing.T) {
@@ -233,7 +233,7 @@ func TestAllModeRequiresExplicitConfiguration(t *testing.T) {
 	}
 	all := newTestStore(t, map[string]string{envChatSyncMode: "all"})
 	seedChatName(t, all, chatC)
-	handleMessage(nil, all, liveMessage(t, chatC, false, "LIVE"), waLog.Noop)
+	handleMessage(nil, all, liveMessage(t, chatC, false, "LIVE"))
 	if messageCount(t, all, chatC) != 1 {
 		t.Fatal("mode all did not store")
 	}
@@ -247,10 +247,28 @@ type apiClient struct {
 	token   string
 }
 
+// newTestMediaDirs prepares synthetic media directories below t.TempDir().
+func newTestMediaDirs(t *testing.T) *MediaDirs {
+	t.Helper()
+	base := t.TempDir()
+	dirs, err := loadRuntimeDirs(envMap(map[string]string{
+		envStoreDir: filepath.Join(base, "store"), envMediaDownloadDir: filepath.Join(base, "dl"), envMediaUploadDir: filepath.Join(base, "up"),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prep, _, err := prepareRuntimeDirs(dirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(prep.Close)
+	return newMediaDirs(dirs, prep, Limits{MaxRequestBytes: defaultMaxRequestBytes, MaxUploadBytes: 1024, MaxDownloadBytes: 1024, MaxConcurrentMedia: 2})
+}
+
 func newAPI(t *testing.T, s *MessageStore) *apiClient {
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, nil)
+	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t))
 	return &apiClient{t: t, handler: requireBearerToken(token, mux), token: token}
 }
 
@@ -357,7 +375,7 @@ func TestRemovingLastEntryNeverEnablesFullStorage(t *testing.T) {
 		if s.ChatAllowed(chat) {
 			t.Fatal("empty dynamic table enabled storage")
 		}
-		handleMessage(nil, s, liveMessage(t, chat, false, "AFTER"), waLog.Noop)
+		handleMessage(nil, s, liveMessage(t, chat, false, "AFTER"))
 	}
 	if n := countRows(t, s, "SELECT COUNT(*) FROM messages"); n != 0 {
 		t.Fatalf("%d messages stored after removing last entry", n)

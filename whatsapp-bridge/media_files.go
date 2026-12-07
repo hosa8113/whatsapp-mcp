@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -48,7 +49,21 @@ type MediaDirs struct {
 	uploadDirAbs       string
 	uploadDirReal      string
 	downloadDirAbsPath string
+	slots              chan struct{}
 }
+
+// tryAcquire reserves one of the parallel media operation slots without
+// waiting; callers answer 503 when none is free.
+func (m *MediaDirs) tryAcquire() bool {
+	select {
+	case m.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *MediaDirs) release() { <-m.slots }
 
 func newMediaDirs(dirs RuntimeDirs, prepared *preparedDirs, limits Limits) *MediaDirs {
 	real, err := filepath.EvalSymlinks(dirs.MediaUpload)
@@ -63,6 +78,7 @@ func newMediaDirs(dirs RuntimeDirs, prepared *preparedDirs, limits Limits) *Medi
 		uploadDirAbs:       dirs.MediaUpload,
 		uploadDirReal:      real,
 		downloadDirAbsPath: dirs.MediaDownload,
+		slots:              make(chan struct{}, max(limits.MaxConcurrentMedia, 1)),
 	}
 }
 
@@ -169,6 +185,10 @@ func mediaErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, errMediaTooLarge):
 		return 413
+	case errors.Is(err, context.DeadlineExceeded):
+		return 504
+	case errors.Is(err, context.Canceled):
+		return 503
 	case errors.Is(err, errMediaNotFound):
 		return 404
 	case errors.Is(err, errMediaForbidden), errors.Is(err, errMediaNotAllowed):
@@ -227,7 +247,7 @@ func (m *MediaDirs) writeDownload(name string, fill func(f *limitedFile) error) 
 	tmp := ".partial-" + hex.EncodeToString(rnd[:])
 	f, err := m.Download.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return "", fmt.Errorf("cannot create download file: %v", err)
+		return "", fmt.Errorf("cannot create download file: %s", osErrorKind(err))
 	}
 	defer m.Download.Remove(tmp)
 
@@ -247,9 +267,34 @@ func (m *MediaDirs) writeDownload(name string, fill func(f *limitedFile) error) 
 		return "", err
 	}
 	if err := m.Download.Link(tmp, name); err != nil {
-		return "", fmt.Errorf("cannot publish download file: %v", err)
+		return "", fmt.Errorf("cannot publish download file: %s", osErrorKind(err))
 	}
 	return filepath.Join(m.downloadDirAbsPath, name), nil
+}
+
+// cleanupPartials removes temporary ".partial-*" files left in the download
+// directory by an interrupted download. Only regular files with that prefix
+// are touched. It returns the number of removed files.
+func (m *MediaDirs) cleanupPartials() int {
+	dir, err := m.Download.Open(".")
+	if err != nil {
+		return 0
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".partial-") || !e.Type().IsRegular() {
+			continue
+		}
+		if m.Download.Remove(e.Name()) == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 // limitedFile implements whatsmeow.File and fails writes beyond max. It

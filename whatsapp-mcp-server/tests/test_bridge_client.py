@@ -125,12 +125,7 @@ class BridgeTestCase(unittest.TestCase):
 
 class MockedRequestTests(BridgeTestCase):
     def ok_response(self):
-        resp = mock.Mock(spec=requests.Response)
-        resp.status_code = 200
-        resp.is_redirect = False
-        resp.json.return_value = {"success": True, "message": "ok", "path": "/tmp/x"}
-        resp.text = "{}"
-        return resp
+        return fakes.response()
 
     def test_authorization_header_and_request_options(self):
         with mock.patch.object(requests.Session, "request", autospec=True, return_value=self.ok_response()) as req:
@@ -233,7 +228,7 @@ class LocalServerTests(BridgeTestCase):
             success, message = whatsapp.send_message("123", "hi")
             monitored = whatsapp.list_monitored_chats()
         self.assertFalse(success)
-        self.assertIn("redirect", message)
+        self.assertIn("not sent", message)
         self.assertFalse(monitored["success"])
         self.assertEqual(foreign.requests, [])
         self.assert_no_token(message, monitored)
@@ -268,13 +263,14 @@ class LocalServerTests(BridgeTestCase):
                         whatsapp.unmonitor_chat("123"), whatsapp.list_monitored_chats()]
         # Connection refused on an unused loopback port
         self.use_url(f"http://127.0.0.1:{free_loopback_port()}")
-        with mock.patch("builtins.print") as fake_print:
+        with self.assertLogs("whatsapp_mcp", level="DEBUG") as logs:
             outputs += [whatsapp.send_message("123", "hi"), whatsapp.monitor_chat("123"),
                         self.with_verified_policy(whatsapp.download_media, "id", "123@s.whatsapp.net")]
-        printed = [call.args for call in fake_print.call_args_list]
+        logged = [str(getattr(r, "wa_fields", "")) + r.getMessage() for r in logs.records]
         self.assertEqual(len(outputs), 7)
-        self.assertTrue(printed, "download_media reports its error via print")
-        self.assert_no_token(*outputs, *printed)
+        self.assertTrue(any("media_download" in line for line in logged), "download_media logs its failure")
+        self.assertEqual(outputs[4], (False, "Bridge not reachable; the message was not sent"))
+        self.assert_no_token(*outputs, *logged)
 
 
 class ImportSideEffectTests(unittest.TestCase):
@@ -323,7 +319,8 @@ class ImportSideEffectTests(unittest.TestCase):
         try:
             # The startup summary is printed before the stdio loop starts.
             line = proc.stderr.readline()
-            self.assertIn("0 tools enabled", line)
+            self.assertIn("event=mcp_server_starting", line)
+            self.assertIn("tools=0", line)
             self.assertIsNone(proc.poll(), "server must keep running without a token")
         finally:
             proc.kill()

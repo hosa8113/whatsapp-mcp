@@ -1,13 +1,17 @@
 import functools
+import inspect
+import logging
 import os
 import sys
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 import bridge_client
 import privacy
+from app_logging import configure_logging, log_event
 from config import (
     BRIDGE_TOOL_GROUPS,
     ConfigError,
+    load_log_config,
     load_max_upload_bytes,
     load_sync_policy,
     load_tool_groups,
@@ -29,7 +33,8 @@ from whatsapp import (
     monitor_chat as whatsapp_monitor_chat,
     unmonitor_chat as whatsapp_unmonitor_chat,
     list_monitored_chats as whatsapp_list_monitored_chats,
-    wait_for_message as whatsapp_wait_for_message
+    wait_for_message as whatsapp_wait_for_message,
+    validate_wait_arguments as whatsapp_validate_wait_arguments,
 )
 
 
@@ -43,6 +48,22 @@ def _policy_checked(fn):
     def wrapper(*args, **kwargs):
         with privacy.verified_policy():
             return fn(*args, **kwargs)
+    return wrapper
+
+
+def _arguments_validated_first(fn):
+    """Reject invalid wait_for_message arguments before the policy check,
+    i.e. without any bridge or database access."""
+    signature = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        error = whatsapp_validate_wait_arguments(bound.arguments["timeout_seconds"], bound.arguments["content_pattern"])
+        if error:
+            return {"success": False, "message": error}
+        return fn(*args, **kwargs)
     return wrapper
 
 @_policy_checked
@@ -316,6 +337,7 @@ def list_monitored_chats() -> Dict[str, Any]:
     """List the monitoring allowlist and whether filtering is currently active."""
     return whatsapp_list_monitored_chats()
 
+@_arguments_validated_first
 @_policy_checked
 def wait_for_message(
     chat_jid: str = "",
@@ -383,6 +405,8 @@ if __name__ == "__main__":
 
     # Fail fast on invalid configuration; stdout is reserved for the stdio protocol
     try:
+        log_config = load_log_config()
+        configure_logging(log_config)
         groups = load_tool_groups()
         load_sync_policy()
         if BRIDGE_TOOL_GROUPS.intersection(groups):
@@ -395,9 +419,8 @@ if __name__ == "__main__":
         sys.exit(2)
 
     mcp = build_server(groups)
-    print(
-        f"WhatsApp MCP server: tool groups [{', '.join(groups) or 'none'}], "
-        f"{sum(len(TOOL_GROUPS[g]) for g in groups)} tools enabled",
-        file=sys.stderr,
+    log_event(
+        logging.INFO, "mcp_server_starting", tool_groups=",".join(groups) or "none",
+        tools=sum(len(TOOL_GROUPS[g]) for g in groups), timezone=log_config.tz_name,
     )
     mcp.run(transport='stdio')

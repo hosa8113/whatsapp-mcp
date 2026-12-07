@@ -11,15 +11,18 @@ import (
 )
 
 const (
-	envStoreDir          = "WHATSAPP_STORE_DIR"
-	envMediaDownloadDir  = "WHATSAPP_MEDIA_DOWNLOAD_DIR"
-	envMediaUploadDir    = "WHATSAPP_MEDIA_UPLOAD_DIR"
-	envMaxRequestBytes   = "WHATSAPP_BRIDGE_MAX_REQUEST_BYTES"
-	envMaxUploadBytes    = "WHATSAPP_MEDIA_MAX_UPLOAD_BYTES"
-	envMaxDownloadBytes  = "WHATSAPP_MEDIA_MAX_DOWNLOAD_BYTES"
-	defaultStoreDir      = "store"
-	defaultMediaDownload = "media/downloads"
-	defaultMediaUpload   = "media/uploads"
+	envStoreDir           = "WHATSAPP_STORE_DIR"
+	envMediaDownloadDir   = "WHATSAPP_MEDIA_DOWNLOAD_DIR"
+	envMediaUploadDir     = "WHATSAPP_MEDIA_UPLOAD_DIR"
+	envMaxRequestBytes    = "WHATSAPP_BRIDGE_MAX_REQUEST_BYTES"
+	envMaxUploadBytes     = "WHATSAPP_MEDIA_MAX_UPLOAD_BYTES"
+	envMaxDownloadBytes   = "WHATSAPP_MEDIA_MAX_DOWNLOAD_BYTES"
+	envMaxConcurrentMedia = "WHATSAPP_MEDIA_MAX_CONCURRENT"
+
+	defaultMaxConcurrentMedia = 2
+	defaultStoreDir           = "store"
+	defaultMediaDownload      = "media/downloads"
+	defaultMediaUpload        = "media/uploads"
 
 	// JSON bodies only carry paths and text (WhatsApp text is limited to
 	// 65536 characters; JSON escaping can need up to 6 bytes per character).
@@ -49,6 +52,9 @@ type Limits struct {
 	MaxRequestBytes  int64
 	MaxUploadBytes   int64
 	MaxDownloadBytes int64
+	// Parallel media uploads/downloads; bounds memory to about
+	// MaxConcurrentMedia x MaxUploadBytes.
+	MaxConcurrentMedia int64
 }
 
 // loadRuntimeDirs resolves the directory settings. Relative paths are
@@ -141,6 +147,9 @@ func loadLimits(getenv func(string) string) (Limits, error) {
 	if l.MaxDownloadBytes, err = parse(envMaxDownloadBytes, defaultMaxMediaBytes, 1, maxMaxMediaBytes); err != nil {
 		return Limits{}, err
 	}
+	if l.MaxConcurrentMedia, err = parse(envMaxConcurrentMedia, defaultMaxConcurrentMedia, 1, 16); err != nil {
+		return Limits{}, err
+	}
 	return l, nil
 }
 
@@ -182,7 +191,7 @@ func prepareRuntimeDirs(d RuntimeDirs) (*preparedDirs, []string, error) {
 	}{{d.Store, &real.Store}, {d.MediaDownload, &real.MediaDownload}, {d.MediaUpload, &real.MediaUpload}} {
 		r, err := filepath.EvalSymlinks(p.src)
 		if err != nil {
-			return nil, warnings, fmt.Errorf("cannot resolve runtime directory: %v", err)
+			return nil, warnings, fmt.Errorf("cannot resolve runtime directory: %s", osErrorKind(err))
 		}
 		*p.dst = r
 	}
@@ -199,7 +208,7 @@ func prepareRuntimeDirs(d RuntimeDirs) (*preparedDirs, []string, error) {
 	}
 	if err != nil {
 		p.Close()
-		return nil, warnings, fmt.Errorf("cannot open runtime directory: %v", err)
+		return nil, warnings, fmt.Errorf("cannot open runtime directory: %s", osErrorKind(err))
 	}
 
 	for _, db := range []string{sessionDBName, messagesDBName} {
@@ -227,11 +236,11 @@ func sidecars(db string) []string {
 
 func ensurePrivateDir(label, path string) (string, error) {
 	if err := os.MkdirAll(path, 0o700); err != nil {
-		return "", fmt.Errorf("cannot create %s: %v", label, err)
+		return "", fmt.Errorf("cannot create %s: %s", label, osErrorKind(err))
 	}
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return "", fmt.Errorf("cannot inspect %s: %v", label, err)
+		return "", fmt.Errorf("cannot inspect %s: %s", label, osErrorKind(err))
 	}
 	if fi.Mode()&fs.ModeSymlink != 0 {
 		return "", fmt.Errorf("%s must not be a symlink", label)
@@ -246,7 +255,7 @@ func ensurePrivateDir(label, path string) (string, error) {
 		return "", nil
 	}
 	if err := os.Chmod(path, 0o700); err != nil {
-		return "", fmt.Errorf("cannot restrict permissions of %s: %v", label, err)
+		return "", fmt.Errorf("cannot restrict permissions of %s: %s", label, osErrorKind(err))
 	}
 	if fi, err = os.Lstat(path); err != nil || fi.Mode().Perm()&0o077 != 0 {
 		return "", fmt.Errorf("%s: filesystem does not enforce Unix permissions (use a Linux filesystem, not a Windows drive mounted in WSL)", label)
@@ -265,13 +274,13 @@ func ensurePrivateFile(root *os.Root, name string, create bool) (string, error) 
 		}
 		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
-			return "", fmt.Errorf("cannot create %s: %v", name, err)
+			return "", fmt.Errorf("cannot create %s: %s", name, osErrorKind(err))
 		}
 		f.Close()
 		return "", nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("cannot inspect %s: %v", name, err)
+		return "", fmt.Errorf("cannot inspect %s: %s", name, osErrorKind(err))
 	}
 	if fi.Mode()&fs.ModeSymlink != 0 {
 		return "", fmt.Errorf("%s must not be a symlink", name)
@@ -289,10 +298,24 @@ func ensurePrivateFile(root *os.Root, name string, create bool) (string, error) 
 		return "", nil
 	}
 	if err := root.Chmod(name, 0o600); err != nil {
-		return "", fmt.Errorf("cannot restrict permissions of %s: %v", name, err)
+		return "", fmt.Errorf("cannot restrict permissions of %s: %s", name, osErrorKind(err))
 	}
 	if fi, err = root.Lstat(name); err != nil || fi.Mode().Perm()&0o077 != 0 {
 		return "", fmt.Errorf("%s: filesystem does not enforce Unix permissions", name)
 	}
 	return fmt.Sprintf("%s permissions were too open and have been set to 0600", name), nil
+}
+
+// osErrorKind describes an OS error without its text, which contains paths.
+func osErrorKind(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrPermission):
+		return "permission denied"
+	case errors.Is(err, fs.ErrNotExist):
+		return "does not exist"
+	case errors.Is(err, fs.ErrExist):
+		return "already exists"
+	default:
+		return "i/o error"
+	}
 }

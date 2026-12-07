@@ -2,33 +2,61 @@
 
 - Every request carries "Authorization: Bearer <token>" and only goes to the
   configured bridge base URL plus a fixed API path.
+- Every request carries a random X-Request-ID that also appears in the
+  bridge's logs; only metadata (ID, method, route, status, duration) is logged.
 - Redirects are never followed, so the header cannot leak to another host.
 - trust_env is disabled: proxy variables and ~/.netrc can neither reroute the
   request nor replace the Authorization header.
+- Timeouts: requests' "read" timeout limits each wait for data, not the whole
+  call. A slowly dripping response could therefore run much longer, so the
+  body is read in chunks against a total deadline and a size limit.
 - Configuration is loaded lazily on first use; importing this module performs
   no network access.
 """
 
-from typing import Any, Dict, Optional, Tuple
+import logging
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
 
 import requests
+import urllib3
 
+from app_logging import log_event
 from config import BridgeSettings, load_bridge_settings
 
-# (connect, read) timeouts in seconds
-DEFAULT_TIMEOUT: Tuple[float, float] = (5.0, 30.0)
-# Media upload/download is done synchronously by the bridge.
-MEDIA_TIMEOUT: Tuple[float, float] = (5.0, 300.0)
 
-ALLOWED_PATHS = frozenset({"/api/send", "/api/download", "/api/monitor", "/api/policy"})
+@dataclass(frozen=True)
+class BridgeTimeouts:
+    connect: float  # TCP connect
+    read: float     # max wait for the next data (headers or body chunk)
+    total: float    # whole call including the response body
+
+
+# Text messages and monitor calls; the bridge's own send deadline is 60 s.
+DEFAULT_TIMEOUT = BridgeTimeouts(connect=5.0, read=75.0, total=80.0)
+# Media upload/download; the bridge's own media deadline is 5 min.
+MEDIA_TIMEOUT = BridgeTimeouts(connect=5.0, read=320.0, total=330.0)
 # The policy check precedes every data access, so it must fail fast.
-POLICY_TIMEOUT: Tuple[float, float] = (2.0, 5.0)
+POLICY_TIMEOUT = BridgeTimeouts(connect=2.0, read=5.0, total=8.0)
+
+MAX_RESPONSE_BYTES = 1 << 20
+ALLOWED_PATHS = frozenset({"/api/send", "/api/download", "/api/monitor", "/api/policy"})
 
 _settings: Optional[BridgeSettings] = None
 
 
 class BridgeRedirectError(requests.RequestException):
     """The bridge answered with a redirect, which is never followed."""
+
+
+class BridgeTotalTimeout(requests.Timeout):
+    """The bridge response did not complete within the total deadline."""
+
+
+class BridgeResponseTooLarge(requests.RequestException):
+    """The bridge response exceeded MAX_RESPONSE_BYTES."""
 
 
 def get_settings() -> BridgeSettings:
@@ -44,34 +72,95 @@ def reset_settings() -> None:
     _settings = None
 
 
+def new_request_id() -> str:
+    return secrets.token_hex(16)
+
+
+def error_category(exc: BaseException) -> str:
+    if isinstance(exc, requests.ConnectTimeout):
+        return "connect_timeout"
+    if isinstance(exc, requests.Timeout):
+        return "timeout"
+    if isinstance(exc, requests.ConnectionError):
+        return "connection_error"
+    if isinstance(exc, BridgeRedirectError):
+        return "redirect"
+    if isinstance(exc, BridgeResponseTooLarge):
+        return "response_too_large"
+    return "request_error"
+
+
+def _read_body(response: requests.Response, deadline: float) -> None:
+    # read1() returns whatever is available after a single receive, so the
+    # deadline is checked even if the body trickles in byte by byte
+    # (iter_content() would block until a full chunk has arrived).
+    chunks = []
+    size = 0
+    while True:
+        try:
+            chunk = response.raw.read1(64 * 1024)
+        except (urllib3.exceptions.ReadTimeoutError, TimeoutError) as exc:
+            raise requests.ReadTimeout(str(exc)) from None
+        except urllib3.exceptions.ProtocolError as exc:
+            raise requests.ConnectionError("Bridge connection broken while reading the response") from exc
+        if time.monotonic() > deadline:
+            raise BridgeTotalTimeout("Bridge response exceeded the total time limit")
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > MAX_RESPONSE_BYTES:
+            raise BridgeResponseTooLarge("Bridge response too large")
+        chunks.append(chunk)
+    if time.monotonic() > deadline:
+        raise BridgeTotalTimeout("Bridge response exceeded the total time limit")
+    response._content = b"".join(chunks)
+    response._content_consumed = True
+
+
 def request(
     method: str,
     path: str,
     *,
     json: Optional[Dict[str, Any]] = None,
     params: Optional[Dict[str, str]] = None,
-    timeout: Tuple[float, float] = DEFAULT_TIMEOUT,
+    timeout: BridgeTimeouts = DEFAULT_TIMEOUT,
 ) -> requests.Response:
     if path not in ALLOWED_PATHS:
-        raise ValueError(f"Unsupported bridge path: {path}")
+        raise ValueError("Unsupported bridge path")
     settings = get_settings()
-    with requests.Session() as session:
-        session.trust_env = False
-        response = session.request(
-            method,
-            settings.base_url + path,
-            json=json,
-            params=params,
-            headers={
-                "Authorization": f"Bearer {settings.token}",
-                "Accept": "application/json",
-            },
-            timeout=timeout,
-            allow_redirects=False,
-        )
-    if response.is_redirect or 300 <= response.status_code < 400:
-        response.close()
-        raise BridgeRedirectError(f"Bridge returned an unexpected redirect (HTTP {response.status_code})")
+    request_id = new_request_id()
+    route = path.rsplit("/", 1)[-1]
+    start = time.monotonic()
+    deadline = start + timeout.total
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.request(
+                method,
+                settings.base_url + path,
+                json=json,
+                params=params,
+                headers={
+                    "Authorization": f"Bearer {settings.token}",
+                    "Accept": "application/json",
+                    "X-Request-ID": request_id,
+                },
+                timeout=(timeout.connect, timeout.read),
+                allow_redirects=False,
+                stream=True,
+            )
+            try:
+                if response.is_redirect or 300 <= response.status_code < 400:
+                    raise BridgeRedirectError(f"Bridge returned an unexpected redirect (HTTP {response.status_code})")
+                _read_body(response, deadline)
+            finally:
+                response.close()
+    except requests.RequestException as exc:
+        log_event(logging.WARNING, "bridge_request_failed", request_id=request_id, method=method, route=route,
+                  error=error_category(exc), duration_ms=int((time.monotonic() - start) * 1000))
+        raise
+    log_event(logging.INFO, "bridge_request", request_id=request_id, method=method, route=route,
+              status=response.status_code, duration_ms=int((time.monotonic() - start) * 1000))
     return response
 
 

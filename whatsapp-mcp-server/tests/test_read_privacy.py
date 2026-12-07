@@ -297,11 +297,7 @@ class WaitForMessageTests(ReadPrivacyTestCase):
 
 class MediaPolicyTests(ReadPrivacyTestCase):
     def ok_response(self):
-        resp = mock.Mock(spec=requests.Response)
-        resp.status_code = 200
-        resp.is_redirect = False
-        resp.json.return_value = {"success": True, "path": "/tmp/a.jpg"}
-        return resp
+        return fakes.response(200, {"success": True, "path": "/tmp/a.jpg"})
 
     def test_non_permitted_media_never_requested(self):
         with mock.patch.object(requests.Session, "request", autospec=True, return_value=self.ok_response()) as req:

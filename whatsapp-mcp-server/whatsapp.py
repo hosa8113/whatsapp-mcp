@@ -4,16 +4,54 @@ from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os.path
 import requests
+import urllib3
 import json
 import audio
+import logging
+import math
+import re
+import time
 import bridge_client
 import media_files
 import privacy
+import regex_guard
+from app_logging import log_event
 from config import resolve_messages_db_path
 
 MESSAGES_DB_PATH = resolve_messages_db_path()
 # How often wait_for_message re-verifies the bridge policy while waiting
 WAIT_POLICY_RECHECK_SECONDS = 5.0
+# wait_for_message blocks the (single-threaded) MCP server while waiting
+MAX_WAIT_SECONDS = 120.0
+WAIT_POLL_INTERVAL_SECONDS = 0.5
+# Python's re has no time limit; short patterns limit (but do not exclude)
+# catastrophic backtracking. See README.
+MAX_CONTENT_PATTERN_LENGTH = 200
+# Monotonic clock and sleep used by wait_for_message (replaced in tests)
+_clock = time.monotonic
+_sleep = time.sleep
+
+
+def validate_wait_arguments(timeout_seconds, content_pattern) -> Optional[str]:
+    """Return an error message for invalid wait_for_message arguments, else None.
+
+    Called before any bridge or database access.
+    """
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or not 0 < timeout_seconds <= MAX_WAIT_SECONDS
+    ):
+        return f"timeout_seconds must be a number greater than 0 and at most {int(MAX_WAIT_SECONDS)}"
+    if content_pattern is not None and content_pattern != "":
+        if not isinstance(content_pattern, str) or len(content_pattern) > MAX_CONTENT_PATTERN_LENGTH:
+            return f"content_pattern must be at most {MAX_CONTENT_PATTERN_LENGTH} characters"
+        try:
+            re.compile(content_pattern, re.IGNORECASE)
+        except re.error as e:
+            return f"Invalid regex in content_pattern: {e.msg}"
+    return None
 
 @dataclass
 class Message:
@@ -90,7 +128,7 @@ def get_sender_name(sender_jid: str) -> str:
             return sender_jid
         
     except sqlite3.Error as e:
-        print(f"Database error while getting sender name: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="get_sender_name", error=type(e).__name__)
         return sender_jid
     finally:
         if 'conn' in locals():
@@ -113,7 +151,7 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
         output += f"From: {sender_name}: {content_prefix}{message.content}\n"
     except Exception as e:
-        print(f"Error formatting message: {e}")
+        log_event(logging.WARNING, "message_format_failed", error=type(e).__name__)
     return output
 
 def format_messages_list(messages: List[Message], show_chat_info: bool = True) -> None:
@@ -221,7 +259,7 @@ def list_messages(
         return format_messages_list(result, show_chat_info=True)    
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="list_messages", error=type(e).__name__)
         return []
     finally:
         if 'conn' in locals():
@@ -314,7 +352,7 @@ def get_message_context(
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="get_message_context", error=type(e).__name__)
         raise
     finally:
         if 'conn' in locals():
@@ -388,7 +426,7 @@ def list_chats(
         return result
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="list_chats", error=type(e).__name__)
         return []
     finally:
         if 'conn' in locals():
@@ -430,7 +468,7 @@ def search_contacts(query: str) -> List[Contact]:
         return result
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="search_contacts", error=type(e).__name__)
         return []
     finally:
         if 'conn' in locals():
@@ -481,7 +519,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         return result
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="get_contact_chats", error=type(e).__name__)
         return []
     finally:
         if 'conn' in locals():
@@ -530,7 +568,7 @@ def get_last_interaction(jid: str) -> str:
         return format_message(message)
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="get_last_interaction", error=type(e).__name__)
         return None
     finally:
         if 'conn' in locals():
@@ -578,7 +616,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="get_chat", error=type(e).__name__)
         return None
     finally:
         if 'conn' in locals():
@@ -621,11 +659,55 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        log_event(logging.WARNING, "db_query_failed", operation="get_direct_chat_by_contact", error=type(e).__name__)
         return None
     finally:
         if 'conn' in locals():
             conn.close()
+
+UNKNOWN_DELIVERY = (
+    "Delivery status unknown: the bridge did not answer in time. The message may have been "
+    "delivered. Do not resend automatically; check the chat first."
+)
+
+
+def _send_result(response) -> Tuple[bool, str]:
+    """Interpret /api/send. HTTP 504 / status "unknown" means: possibly delivered."""
+    try:
+        result = response.json()
+    except ValueError:
+        result = {}
+    if not isinstance(result, dict):
+        result = {}
+    if response.status_code == 200:
+        return result.get("success", False), result.get("message", "Unknown response")
+    if response.status_code == 504 or result.get("status") == "unknown":
+        log_event(logging.WARNING, "send_outcome_unknown", status=response.status_code)
+        return False, result.get("message") or UNKNOWN_DELIVERY
+    return False, f"Error: HTTP {response.status_code} - {result.get('message', 'request failed')}"
+
+
+def _send_exception_result(exc: Exception) -> Tuple[bool, str]:
+    """Never retried: once the request may have reached the bridge, the
+    message may have been delivered even if no answer arrived."""
+    if _definitely_not_sent(exc):
+        return False, "Bridge not reachable; the message was not sent"
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        log_event(logging.WARNING, "send_outcome_unknown", error=bridge_client.error_category(exc))
+        return False, UNKNOWN_DELIVERY
+    return False, f"Request error ({bridge_client.error_category(exc)})"
+
+
+def _definitely_not_sent(exc: Exception) -> bool:
+    # No connection was established, or something other than the bridge's
+    # send handler answered (redirect): nothing can have been sent.
+    if isinstance(exc, (requests.ConnectTimeout, bridge_client.BridgeRedirectError)):
+        return True
+    if isinstance(exc, requests.ConnectionError) and exc.args:
+        reason = getattr(exc.args[0], "reason", None)
+        return isinstance(reason, urllib3.exceptions.NewConnectionError)
+    return False
+
 
 def send_message(recipient: str, message: str, reply_id: str = None, reply_type: str = None, context_id: str = None) -> Tuple[bool, str]:
     try:
@@ -649,15 +731,10 @@ def send_message(recipient: str, message: str, reply_id: str = None, reply_type:
         
         response = bridge_client.post("/api/send", json=payload)
         
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
+        return _send_result(response)
             
     except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
+        return _send_exception_result(e)
     except json.JSONDecodeError:
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
@@ -685,15 +762,10 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         
         response = bridge_client.post("/api/send", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
         
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
+        return _send_result(response)
             
     except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
+        return _send_exception_result(e)
     except json.JSONDecodeError:
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
@@ -720,15 +792,10 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
         except (media_files.MediaFileError, audio.AudioConversionError) as e:
             return False, str(e)
         
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
+        return _send_result(response)
             
     except requests.RequestException as e:
-        return False, f"Request error: {str(e)}"
+        return _send_exception_result(e)
     except json.JSONDecodeError:
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
@@ -759,24 +826,24 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
         if response.status_code == 200:
             result = response.json()
             if result.get("success", False):
-                path = result.get("path")
-                print(f"Media downloaded successfully: {path}")
-                return path
-            else:
-                print(f"Download failed: {result.get('message', 'Unknown error')}")
-                return None
-        else:
-            print(f"Error: HTTP {response.status_code} - {response.text}")
+                log_event(logging.INFO, "media_download", outcome="ok")
+                return result.get("path")
+            log_event(logging.WARNING, "media_download", outcome="failed")
             return None
-            
-    except requests.RequestException as e:
-        print(f"Request error: {str(e)}")
+        log_event(logging.WARNING, "media_download", outcome="failed", status=response.status_code)
         return None
-    except json.JSONDecodeError:
-        print(f"Error parsing response: {response.text}")
+
+    except privacy.PolicyVerificationError:
+        log_event(logging.WARNING, "media_download", outcome="policy_unverified")
+        return None
+    except requests.RequestException as e:
+        log_event(logging.WARNING, "media_download", outcome="request_error", error=bridge_client.error_category(e))
+        return None
+    except ValueError:
+        log_event(logging.WARNING, "media_download", outcome="invalid_response")
         return None
     except Exception as e:
-        print(f"Unexpected error: {str(e)}")
+        log_event(logging.WARNING, "media_download", outcome="unexpected_error", error=type(e).__name__)
         return None
 
 def monitor_chat(jid: str, label: Optional[str] = None) -> Tuple[bool, str]:
@@ -830,15 +897,13 @@ def wait_for_message(
     periodically, and both are checked again right before a message is
     returned. Any failure denies access.
     """
-    import re
-    import time as time_module
-
-    compiled = None
-    if content_pattern:
-        try:
-            compiled = re.compile(content_pattern, re.IGNORECASE)
-        except re.error as e:
-            return {"success": False, "message": f"Invalid regex in content_pattern: {e}"}
+    # Validate before any database or bridge access
+    error = validate_wait_arguments(timeout_seconds, content_pattern)
+    if error:
+        return {"success": False, "message": error}
+    poll_interval_seconds = min(max(float(poll_interval_seconds), 0.2), 5.0)
+    # Untrusted pattern on untrusted content: evaluated in a killable worker
+    matcher = regex_guard.GuardedPattern(content_pattern) if content_pattern else None
 
     query = """
         SELECT messages.rowid, messages.id, messages.chat_jid, messages.sender,
@@ -863,12 +928,12 @@ def wait_for_message(
         # cannot expose messages that were stored before this call.
         baseline_rowid = privacy.max_message_rowid(MESSAGES_DB_PATH)
 
-        deadline = time_module.monotonic() + timeout_seconds
-        next_policy_check = time_module.monotonic() + WAIT_POLICY_RECHECK_SECONDS
-        while time_module.monotonic() < deadline:
-            if time_module.monotonic() >= next_policy_check:
+        deadline = _clock() + timeout_seconds
+        next_policy_check = _clock() + WAIT_POLICY_RECHECK_SECONDS
+        while _clock() < deadline:
+            if _clock() >= next_policy_check:
                 privacy.verify_bridge_policy()
-                next_policy_check = time_module.monotonic() + WAIT_POLICY_RECHECK_SECONDS
+                next_policy_check = _clock() + WAIT_POLICY_RECHECK_SECONDS
 
             conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
             try:
@@ -879,7 +944,7 @@ def wait_for_message(
             for row in rows:
                 baseline_rowid = max(baseline_rowid, row[0])
                 content = row[4] or ""
-                if compiled and not compiled.search(content):
+                if matcher and not matcher.search(content):
                     continue
                 # Final check: bridge policy and current chat permission.
                 privacy.verify_bridge_policy()
@@ -897,15 +962,27 @@ def wait_for_message(
                         "media_type": row[7],
                     },
                 }
-            time_module.sleep(poll_interval_seconds)
+            remaining = deadline - _clock()
+            if remaining > 0:
+                _sleep(min(poll_interval_seconds, remaining))
 
         return {
             "success": False,
             "message": f"Timed out after {timeout_seconds}s waiting for a matching message",
         }
+    except regex_guard.RegexTimeout:
+        log_event(logging.WARNING, "wait_for_message_regex_timeout")
+        return {"success": False, "message": "content_pattern evaluation took longer than "
+                f"{regex_guard.MATCH_TIMEOUT_SECONDS:g} s and was aborted; use a simpler pattern"}
     except privacy.PolicyVerificationError as e:
+        log_event(logging.WARNING, "wait_for_message_denied")
         return {"success": False, "message": f"Access denied: {e}"}
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        log_event(logging.WARNING, "db_query_failed", operation="wait_for_message", error=type(e).__name__)
         return {"success": False, "message": "Database error while waiting for a message"}
     except Exception as e:
+        log_event(logging.WARNING, "wait_for_message_failed", error=type(e).__name__)
         return {"success": False, "message": f"Unexpected error ({type(e).__name__})"}
+    finally:
+        if matcher:
+            matcher.close()

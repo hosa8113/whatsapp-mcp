@@ -143,7 +143,7 @@ func TestRuntimeDirConfig(t *testing.T) {
 	if filepath.Base(cfg.Dirs.Store) != "store" || filepath.Base(cfg.Dirs.MediaUpload) != "uploads" || filepath.Base(cfg.Dirs.MediaDownload) != "downloads" {
 		t.Fatalf("unexpected defaults: %+v", cfg.Dirs)
 	}
-	if cfg.Limits != (Limits{MaxRequestBytes: defaultMaxRequestBytes, MaxUploadBytes: defaultMaxMediaBytes, MaxDownloadBytes: defaultMaxMediaBytes}) {
+	if cfg.Limits != (Limits{MaxRequestBytes: defaultMaxRequestBytes, MaxUploadBytes: defaultMaxMediaBytes, MaxDownloadBytes: defaultMaxMediaBytes, MaxConcurrentMedia: defaultMaxConcurrentMedia}) {
 		t.Fatalf("unexpected default limits: %+v", cfg.Limits)
 	}
 
