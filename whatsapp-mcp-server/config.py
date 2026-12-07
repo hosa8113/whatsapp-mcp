@@ -5,17 +5,39 @@ filesystem access, so importing this module has no side effects. Error
 messages name variables but never include their values.
 """
 
+import hashlib
 import ipaddress
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Callable, Iterable, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 ENV_BRIDGE_URL = "WHATSAPP_BRIDGE_URL"
 ENV_BRIDGE_TOKEN = "WHATSAPP_BRIDGE_TOKEN"
 ENV_MESSAGES_DB = "WHATSAPP_MESSAGES_DB"
+ENV_CHAT_SYNC_MODE = "WHATSAPP_CHAT_SYNC_MODE"
+ENV_CHAT_ALLOWLIST = "WHATSAPP_CHAT_ALLOWLIST"
+ENV_ALLOW_MONITOR_WRITE = "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE"
+ENV_TOOL_GROUPS = "WHATSAPP_MCP_TOOL_GROUPS"
+
+SYNC_MODES = ("none", "allowlist", "all")
+TOOL_GROUP_NAMES = ("read", "send", "media", "admin")
+# Groups whose tools call the bridge REST API and therefore need the token.
+# "read" needs it too: every data access first verifies GET /api/policy.
+BRIDGE_TOOL_GROUPS = frozenset(TOOL_GROUP_NAMES)
+
+# Must match policySemanticsVersion and the fingerprint definition in
+# whatsapp-bridge/sync_policy.go.
+POLICY_VERSION = 1
+_ALLOWLIST_FINGERPRINT_DOMAIN = "whatsapp-mcp/chat-allowlist/v1\n"
+
+# Mirrors parseChatJID in whatsapp-bridge/sync_policy.go (shared test vectors
+# in testdata/sync_policy_vectors.json keep both in sync).
+_CHAT_JID_PATTERN = re.compile(
+    r"(?:[0-9]+@(?:s\.whatsapp\.net|lid|newsletter)|[0-9]+(?:-[0-9]+)?@g\.us)"
+)
 
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8080"
 
@@ -104,6 +126,107 @@ def load_bridge_settings(env: Optional[Mapping[str, str]] = None) -> BridgeSetti
     base_url = validate_bridge_url(env.get(ENV_BRIDGE_URL) or DEFAULT_BRIDGE_URL)
     token = validate_token(env.get(ENV_BRIDGE_TOKEN))
     return BridgeSettings(base_url=base_url, token=token)
+
+
+@dataclass(frozen=True)
+class SyncPolicy:
+    """Storage/read policy, identical to SyncPolicy in the Go bridge.
+
+    none:      no chat is accessible
+    all:       every chat is accessible
+    allowlist: chat must be in the static allowlist and, if monitor writes
+               are enabled, also in the bridge's monitored_jids table
+    """
+
+    mode: str
+    static: frozenset = frozenset()
+    allow_monitor_write: bool = False
+
+    def allows(self, chat_jid: str, dynamic: Optional[Callable[[str], bool]]) -> bool:
+        if self.mode == "all":
+            return True
+        if self.mode != "allowlist" or chat_jid not in self.static:
+            return False
+        if not self.allow_monitor_write:
+            return True
+        if dynamic is None:
+            return False
+        try:
+            return bool(dynamic(chat_jid))
+        except Exception:
+            return False
+
+    def allowed_set(self, dynamic_entries: Optional[Iterable[str]]) -> Optional[frozenset]:
+        """Return the accessible chat JIDs, or None if all chats are accessible.
+
+        dynamic_entries=None means the dynamic table could not be read.
+        """
+        if self.mode == "all":
+            return None
+        if self.mode != "allowlist":
+            return frozenset()
+        if not self.allow_monitor_write:
+            return self.static
+        if dynamic_entries is None:
+            return frozenset()
+        return self.static & frozenset(dynamic_entries)
+
+    def allowlist_fingerprint(self) -> str:
+        """Same value as SyncPolicy.AllowlistFingerprint in the bridge.
+
+        Detects a differing allowlist; it is not an anonymisation of the JIDs
+        and must not be logged.
+        """
+        data = _ALLOWLIST_FINGERPRINT_DOMAIN + "\n".join(sorted(self.static))
+        return "sha256:" + hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def parse_chat_jid(raw: str) -> str:
+    if not raw or not _CHAT_JID_PATTERN.fullmatch(raw):
+        raise ConfigError("not a valid chat JID")
+    return raw
+
+
+def load_sync_policy(env: Optional[Mapping[str, str]] = None) -> SyncPolicy:
+    env = os.environ if env is None else env
+    mode = env.get(ENV_CHAT_SYNC_MODE, "") or "none"
+    if mode not in SYNC_MODES:
+        raise ConfigError(f"{ENV_CHAT_SYNC_MODE} must be one of: none, allowlist, all")
+
+    raw_list = env.get(ENV_CHAT_ALLOWLIST, "")
+    static = set()
+    if raw_list.strip():
+        for i, item in enumerate(raw_list.split(","), start=1):
+            try:
+                static.add(parse_chat_jid(item.strip()))
+            except ConfigError:
+                raise ConfigError(f"{ENV_CHAT_ALLOWLIST} entry #{i} is not a valid chat JID") from None
+    if mode == "all" and static:
+        raise ConfigError(f"{ENV_CHAT_ALLOWLIST} must be empty when {ENV_CHAT_SYNC_MODE}=all")
+
+    write_raw = env.get(ENV_ALLOW_MONITOR_WRITE, "")
+    if write_raw not in ("", "true", "false"):
+        raise ConfigError(f"{ENV_ALLOW_MONITOR_WRITE} must be true or false")
+
+    return SyncPolicy(mode=mode, static=frozenset(static), allow_monitor_write=write_raw == "true")
+
+
+def load_tool_groups(env: Optional[Mapping[str, str]] = None) -> Tuple[str, ...]:
+    """Return the enabled MCP tool groups in canonical order.
+
+    Unset or empty means no groups. There is no wildcard or implicit "all".
+    """
+    env = os.environ if env is None else env
+    raw = env.get(ENV_TOOL_GROUPS, "")
+    if not raw.strip():
+        return ()
+    groups = set()
+    for item in raw.split(","):
+        name = item.strip()
+        if name not in TOOL_GROUP_NAMES:
+            raise ConfigError(f"{ENV_TOOL_GROUPS} contains an unknown group (allowed: read, send, media, admin)")
+        groups.add(name)
+    return tuple(g for g in TOOL_GROUP_NAMES if g in groups)
 
 
 def resolve_messages_db_path(env: Optional[Mapping[str, str]] = None) -> str:

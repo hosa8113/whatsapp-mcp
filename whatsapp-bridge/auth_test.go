@@ -155,6 +155,7 @@ func TestAllRESTEndpointsRequireAuth(t *testing.T) {
 		{http.MethodGet, "/api/monitor"},
 		{http.MethodPost, "/api/monitor"},
 		{http.MethodDelete, "/api/monitor?jid=123"},
+		{http.MethodGet, "/api/policy"},
 	}
 	headers := map[string]string{
 		"no header":   "",

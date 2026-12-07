@@ -22,9 +22,10 @@ const (
 
 // Config holds the validated runtime configuration of the bridge.
 type Config struct {
-	Host  string
-	Port  int
-	Token string
+	Host   string
+	Port   int
+	Token  string
+	Policy SyncPolicy
 }
 
 // Addr returns the listen address in host:port form (IPv6-safe).
@@ -39,7 +40,8 @@ func (c Config) IsLoopback() bool {
 
 // String never includes the token, so a Config can be logged safely.
 func (c Config) String() string {
-	return fmt.Sprintf("Config{Host:%s Port:%d Token:[REDACTED]}", c.Host, c.Port)
+	return fmt.Sprintf("Config{Host:%s Port:%d Token:[REDACTED] SyncMode:%s StaticAllowlist:%d entries MonitorWrite:%t}",
+		c.Host, c.Port, c.Policy.Mode, c.Policy.StaticCount(), c.Policy.AllowMonitorWrite)
 }
 
 // RFC 6750 b64token. Hex and base64 tokens (e.g. openssl rand) both match.
@@ -81,6 +83,12 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	cfg.Token = token
+
+	policy, err := loadSyncPolicy(getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Policy = policy
 
 	return cfg, nil
 }

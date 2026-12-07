@@ -44,18 +44,23 @@ type Message struct {
 
 // Database handler for storing message history
 type MessageStore struct {
-	db *sql.DB
+	db     *sql.DB
+	policy SyncPolicy
 }
 
 // Initialize message store
-func NewMessageStore() (*MessageStore, error) {
+func NewMessageStore(policy SyncPolicy) (*MessageStore, error) {
+	return newMessageStoreAt("store", policy)
+}
+
+func newMessageStoreAt(dir string, policy SyncPolicy) (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(dir, "messages.db")+"?_foreign_keys=on")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -97,7 +102,7 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create tables: %v", err)
 	}
 
-	return &MessageStore{db: db}, nil
+	return &MessageStore{db: db, policy: policy}, nil
 }
 
 // Close the database connection
@@ -110,6 +115,9 @@ type MonitoredJID struct {
 	JID     string `json:"jid"`
 	Label   string `json:"label,omitempty"`
 	AddedAt string `json:"added_at,omitempty"`
+	// Effective is true if the entry currently permits storage, i.e. it is
+	// also part of the static allowlist and dynamic entries are enabled.
+	Effective bool `json:"effective"`
 }
 
 // normalizeJID converts a bare phone number to a full JID. JIDs
@@ -156,27 +164,24 @@ func (store *MessageStore) ListMonitoredJIDs() ([]MonitoredJID, error) {
 		if err := rows.Scan(&m.JID, &m.Label, &m.AddedAt); err != nil {
 			return nil, err
 		}
+		m.Effective = store.policy.Mode == SyncModeAllowlist && store.policy.AllowMonitorWrite && store.policy.InStaticAllowlist(m.JID)
 		jids = append(jids, m)
 	}
 	return jids, rows.Err()
 }
 
-// ShouldStoreChat reports whether messages for the given chat JID should
-// be stored. If the allowlist is empty, all chats are stored (the original
-// behavior). Otherwise only allowlisted JIDs are stored.
-func (store *MessageStore) ShouldStoreChat(chatJID string) bool {
-	var count int
-	if err := store.db.QueryRow("SELECT COUNT(*) FROM monitored_jids").Scan(&count); err != nil {
-		return true // fail open: never silently drop messages on DB errors
-	}
-	if count == 0 {
-		return true
-	}
+// ChatAllowed reports whether messages of the given chat JID may be stored
+// or read, according to the sync policy. Database errors deny access.
+func (store *MessageStore) ChatAllowed(chatJID string) bool {
+	return store.policy.Allows(chatJID, store.isMonitored)
+}
+
+func (store *MessageStore) isMonitored(chatJID string) (bool, error) {
 	var matched int
 	if err := store.db.QueryRow("SELECT COUNT(*) FROM monitored_jids WHERE jid = ?", chatJID).Scan(&matched); err != nil {
-		return true
+		return false, err
 	}
-	return matched > 0
+	return matched > 0, nil
 }
 
 // Store a chat in the database
@@ -545,8 +550,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
 
-	// Skip chats outside the monitoring allowlist (no-op if allowlist is empty)
-	if !messageStore.ShouldStoreChat(chatJID) {
+	// Skip chats not permitted by the sync policy (incl. own outgoing messages)
+	if !messageStore.ChatAllowed(chatJID) {
 		return
 	}
 
@@ -902,6 +907,12 @@ func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageSto
 			return
 		}
 
+		// Stored messages outside the current sync policy stay inaccessible
+		if !messageStore.ChatAllowed(req.ChatJID) {
+			writeJSON(w, http.StatusForbidden, map[string]interface{}{"success": false, "message": "Chat not permitted by sync policy"})
+			return
+		}
+
 		// Download the media
 		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
 
@@ -932,73 +943,9 @@ func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageSto
 		})
 	})
 
-	// Handler for the monitoring allowlist.
-	// GET    /api/monitor          -> list monitored JIDs
-	// POST   /api/monitor          -> add a JID  (body: {"jid": "...", "label": "..."})
-	// DELETE /api/monitor?jid=...  -> remove a JID
-	// When the allowlist is empty, ALL chats are stored (original behavior).
-	// When non-empty, only messages from allowlisted JIDs are stored.
-	mux.HandleFunc("/api/monitor", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-
-		switch r.Method {
-		case http.MethodGet:
-			jids, err := messageStore.ListMonitoredJIDs()
-			if err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": err.Error()})
-				return
-			}
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"success":        true,
-				"monitored_jids": jids,
-				"filter_active":  len(jids) > 0,
-			})
-
-		case http.MethodPost:
-			var req MonitoredJID
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.JID) == "" {
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Body must be JSON with a non-empty 'jid' field"})
-				return
-			}
-			if err := messageStore.AddMonitoredJID(req.JID, req.Label); err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": err.Error()})
-				return
-			}
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"success": true,
-				"message": fmt.Sprintf("Now monitoring %s", normalizeJID(req.JID)),
-			})
-
-		case http.MethodDelete:
-			jid := r.URL.Query().Get("jid")
-			if strings.TrimSpace(jid) == "" {
-				w.WriteHeader(http.StatusBadRequest)
-				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Query parameter 'jid' is required"})
-				return
-			}
-			removed, err := messageStore.RemoveMonitoredJID(jid)
-			if err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": err.Error()})
-				return
-			}
-			if !removed {
-				w.WriteHeader(http.StatusNotFound)
-				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": fmt.Sprintf("%s was not in the allowlist", normalizeJID(jid))})
-				return
-			}
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"success": true,
-				"message": fmt.Sprintf("Stopped monitoring %s", normalizeJID(jid)),
-			})
-
-		default:
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		}
-	})
+	// Handler for the monitoring allowlist (see monitor.go)
+	mux.HandleFunc("/api/monitor", monitorHandler(messageStore))
+	mux.HandleFunc("/api/policy", policyHandler(messageStore))
 }
 
 func main() {
@@ -1016,6 +963,7 @@ func main() {
 	if !cfg.IsLoopback() {
 		logger.Warnf("REST API will listen on non-loopback address %s", cfg.Addr())
 	}
+	logSyncPolicy(logger, cfg.Policy)
 
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
@@ -1053,7 +1001,7 @@ func main() {
 	}
 
 	// Initialize message store
-	messageStore, err := NewMessageStore()
+	messageStore, err := NewMessageStore(cfg.Policy)
 	if err != nil {
 		logger.Errorf("Failed to initialize message store: %v", err)
 		return
@@ -1239,7 +1187,13 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
 	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
 
+	if messageStore.policy.Mode == SyncModeNone {
+		fmt.Printf("History sync not stored (%s=none)\n", envChatSyncMode)
+		return
+	}
+
 	syncedCount := 0
+	skippedCount := 0
 	for _, conversation := range historySync.Data.Conversations {
 		// Parse JID from the conversation
 		if conversation.ID == nil {
@@ -1255,8 +1209,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			continue
 		}
 
-		// Skip chats outside the monitoring allowlist (no-op if allowlist is empty)
-		if !messageStore.ShouldStoreChat(chatJID) {
+		// Skip chats not permitted by the sync policy
+		if !messageStore.ChatAllowed(chatJID) {
+			skippedCount++
 			continue
 		}
 
@@ -1379,7 +1334,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 	}
 
-	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
+	fmt.Printf("History sync complete. Stored %d messages, skipped %d conversations not permitted by sync policy.\n", syncedCount, skippedCount)
 }
 
 // Request history sync from the server

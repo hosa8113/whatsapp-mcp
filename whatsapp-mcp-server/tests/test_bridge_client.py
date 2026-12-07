@@ -14,7 +14,9 @@ from unittest import mock
 import requests
 
 import bridge_client
+import privacy
 import whatsapp
+from tests import fakes
 from config import ENV_BRIDGE_TOKEN, ENV_BRIDGE_URL
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
@@ -90,14 +92,27 @@ class BridgeTestCase(unittest.TestCase):
 
     def setUp(self):
         self.token = secrets.token_hex(32)
-        self.env = mock.patch.dict(os.environ, {ENV_BRIDGE_TOKEN: self.token}, clear=False)
+        # Bridge-call tests are independent of the storage policy; "all" lets
+        # download_media pass its policy pre-check without a database.
+        self.env = mock.patch.dict(
+            os.environ, {ENV_BRIDGE_TOKEN: self.token, "WHATSAPP_CHAT_SYNC_MODE": "all"}, clear=False
+        )
         self.env.start()
         os.environ.pop(ENV_BRIDGE_URL, None)
+        os.environ.pop("WHATSAPP_CHAT_ALLOWLIST", None)
         bridge_client.reset_settings()
+        privacy.reset_sync_policy()
 
     def tearDown(self):
         self.env.stop()
         bridge_client.reset_settings()
+        privacy.reset_sync_policy()
+
+    def with_verified_policy(self, fn, *args):
+        """Run fn like a policy-checked tool, with a bridge that agrees on the policy."""
+        with mock.patch.object(privacy, "fetch_bridge_policy", side_effect=fakes.matching_bridge_policy):
+            with privacy.verified_policy():
+                return fn(*args)
 
     def use_url(self, url):
         os.environ[ENV_BRIDGE_URL] = url
@@ -141,7 +156,8 @@ class MockedRequestTests(BridgeTestCase):
                 ("POST", "/api/send", lambda: whatsapp.send_message("123", "hi", "opt", "list", "ABC")),
                 ("POST", "/api/send", lambda: whatsapp.send_file("123", str(media))),
                 ("POST", "/api/send", lambda: whatsapp.send_audio_message("123", str(voice))),
-                ("POST", "/api/download", lambda: whatsapp.download_media("id", "123@s.whatsapp.net")),
+                ("POST", "/api/download",
+                 lambda: self.with_verified_policy(whatsapp.download_media, "id", "123@s.whatsapp.net")),
                 ("POST", "/api/monitor", lambda: whatsapp.monitor_chat("123", "label")),
                 ("DELETE", "/api/monitor", lambda: whatsapp.unmonitor_chat("123")),
                 ("GET", "/api/monitor", lambda: whatsapp.list_monitored_chats()),
@@ -254,7 +270,7 @@ class LocalServerTests(BridgeTestCase):
         self.use_url(f"http://127.0.0.1:{free_loopback_port()}")
         with mock.patch("builtins.print") as fake_print:
             outputs += [whatsapp.send_message("123", "hi"), whatsapp.monitor_chat("123"),
-                        whatsapp.download_media("id", "123@s.whatsapp.net")]
+                        self.with_verified_policy(whatsapp.download_media, "id", "123@s.whatsapp.net")]
         printed = [call.args for call in fake_print.call_args_list]
         self.assertEqual(len(outputs), 7)
         self.assertTrue(printed, "download_media reports its error via print")
@@ -272,8 +288,9 @@ class ImportSideEffectTests(unittest.TestCase):
             "socket.socket.connect = blocked\n"
             "socket.create_connection = blocked\n"
             "socket.getaddrinfo = blocked\n"
-            "import main, whatsapp, bridge_client, config\n"
+            "import main, whatsapp, bridge_client, config, privacy\n"
             "assert bridge_client._settings is None, 'settings loaded at import'\n"
+            "assert privacy._policy is None, 'policy loaded at import'\n"
             "print(len(attempts))\n"
         )
         env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")}
@@ -285,14 +302,35 @@ class ImportSideEffectTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "0")
 
     def test_server_start_fails_fast_without_token(self):
+        for groups in ("send", "read", "media", "admin"):
+            with self.subTest(groups=groups):
+                env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")}
+                env["WHATSAPP_MCP_TOOL_GROUPS"] = groups
+                result = subprocess.run(
+                    [sys.executable, "-B", "main.py"],
+                    cwd=SERVER_DIR, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "", "stdout is reserved for the MCP stdio protocol")
+                self.assertIn(ENV_BRIDGE_TOKEN, result.stderr)
+
+    def test_server_without_tool_groups_starts_without_token(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("WHATSAPP_")}
-        result = subprocess.run(
+        proc = subprocess.Popen(
             [sys.executable, "-B", "main.py"],
-            cwd=SERVER_DIR, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+            cwd=SERVER_DIR, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        self.assertEqual(result.returncode, 2)
-        self.assertEqual(result.stdout, "", "stdout is reserved for the MCP stdio protocol")
-        self.assertIn(ENV_BRIDGE_TOKEN, result.stderr)
+        try:
+            # The startup summary is printed before the stdio loop starts.
+            line = proc.stderr.readline()
+            self.assertIn("0 tools enabled", line)
+            self.assertIsNone(proc.poll(), "server must keep running without a token")
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
 
 
 if __name__ == "__main__":

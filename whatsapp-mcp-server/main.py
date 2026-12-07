@@ -1,8 +1,10 @@
+import functools
 import sys
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 import bridge_client
-from config import ConfigError
+import privacy
+from config import BRIDGE_TOOL_GROUPS, ConfigError, load_sync_policy, load_tool_groups
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -22,10 +24,20 @@ from whatsapp import (
     wait_for_message as whatsapp_wait_for_message
 )
 
-# Initialize FastMCP server
-mcp = FastMCP("whatsapp")
 
-@mcp.tool()
+def _policy_checked(fn):
+    """Verify the bridge policy before every call of a data-reading tool.
+
+    Database access is only possible inside the verified block; any mismatch
+    or verification failure raises PolicyVerificationError (tool error).
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with privacy.verified_policy():
+            return fn(*args, **kwargs)
+    return wrapper
+
+@_policy_checked
 def search_contacts(query: str) -> List[Dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
     
@@ -35,7 +47,7 @@ def search_contacts(query: str) -> List[Dict[str, Any]]:
     contacts = whatsapp_search_contacts(query)
     return contacts
 
-@mcp.tool()
+@_policy_checked
 def list_messages(
     after: Optional[str] = None,
     before: Optional[str] = None,
@@ -76,7 +88,7 @@ def list_messages(
     )
     return messages
 
-@mcp.tool()
+@_policy_checked
 def list_chats(
     query: Optional[str] = None,
     limit: int = 20,
@@ -102,7 +114,7 @@ def list_chats(
     )
     return chats
 
-@mcp.tool()
+@_policy_checked
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by JID.
     
@@ -113,7 +125,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]
     chat = whatsapp_get_chat(chat_jid, include_last_message)
     return chat
 
-@mcp.tool()
+@_policy_checked
 def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by sender phone number.
     
@@ -123,7 +135,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
     return chat
 
-@mcp.tool()
+@_policy_checked
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str, Any]]:
     """Get all WhatsApp chats involving the contact.
     
@@ -135,7 +147,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
     chats = whatsapp_get_contact_chats(jid, limit, page)
     return chats
 
-@mcp.tool()
+@_policy_checked
 def get_last_interaction(jid: str) -> str:
     """Get most recent WhatsApp message involving the contact.
     
@@ -145,7 +157,7 @@ def get_last_interaction(jid: str) -> str:
     message = whatsapp_get_last_interaction(jid)
     return message
 
-@mcp.tool()
+@_policy_checked
 def get_message_context(
     message_id: str,
     before: int = 5,
@@ -161,7 +173,6 @@ def get_message_context(
     context = whatsapp_get_message_context(message_id, before, after)
     return context
 
-@mcp.tool()
 def send_message(
     recipient: str,
     message: str,
@@ -205,7 +216,6 @@ def send_message(
         "message": status_message
     }
 
-@mcp.tool()
 def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
     
@@ -225,7 +235,6 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
         "message": status_message
     }
 
-@mcp.tool()
 def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
     
@@ -243,7 +252,7 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
         "message": status_message
     }
 
-@mcp.tool()
+@_policy_checked
 def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     """Download media from a WhatsApp message and get the local file path.
     
@@ -268,10 +277,11 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "message": "Failed to download media"
         }
 
-@mcp.tool()
 def monitor_chat(jid: str, label: str = "") -> Dict[str, Any]:
-    """Add a chat to the monitoring allowlist. While the allowlist is non-empty,
-    the bridge ONLY stores messages from allowlisted chats; when empty, it stores everything.
+    """Add a chat to the dynamic monitoring list. Only works if the bridge runs with
+    WHATSAPP_CHAT_SYNC_MODE=allowlist and WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE=true, and
+    only for chats already listed in the static WHATSAPP_CHAT_ALLOWLIST. Messages are
+    stored only for chats in both lists; this tool can never enable storage of other chats.
 
     Args:
         jid: Phone number with country code (no + or symbols), or a full JID:
@@ -282,10 +292,9 @@ def monitor_chat(jid: str, label: str = "") -> Dict[str, Any]:
     success, message = whatsapp_monitor_chat(jid, label)
     return {"success": success, "message": message}
 
-@mcp.tool()
 def unmonitor_chat(jid: str) -> Dict[str, Any]:
-    """Remove a chat from the monitoring allowlist. If the allowlist becomes empty,
-    the bridge goes back to storing messages from ALL chats.
+    """Remove a chat from the dynamic monitoring list. Messages of that chat are no
+    longer stored. An empty list means no chat is stored (never "all chats").
 
     Args:
         jid: The phone number or JID to stop monitoring
@@ -293,12 +302,11 @@ def unmonitor_chat(jid: str) -> Dict[str, Any]:
     success, message = whatsapp_unmonitor_chat(jid)
     return {"success": success, "message": message}
 
-@mcp.tool()
 def list_monitored_chats() -> Dict[str, Any]:
     """List the monitoring allowlist and whether filtering is currently active."""
     return whatsapp_list_monitored_chats()
 
-@mcp.tool()
+@_policy_checked
 def wait_for_message(
     chat_jid: str = "",
     sender_phone_number: str = "",
@@ -325,13 +333,55 @@ def wait_for_message(
         timeout_seconds=timeout_seconds,
     )
 
+TOOL_GROUPS = {
+    "read": (
+        search_contacts,
+        list_messages,
+        list_chats,
+        get_chat,
+        get_direct_chat_by_contact,
+        get_contact_chats,
+        get_last_interaction,
+        get_message_context,
+        wait_for_message,
+    ),
+    "send": (send_message, send_file, send_audio_message),
+    "media": (download_media,),
+    "admin": (monitor_chat, unmonitor_chat, list_monitored_chats),
+}
+
+
+def build_server(groups) -> FastMCP:
+    """Create the MCP server with only the tools of the given groups.
+
+    Tools are registered once; the set cannot change during a session.
+    Unregistered tools are absent from tools/list and rejected by tools/call.
+    """
+    server = FastMCP("whatsapp")
+    registered = set()
+    for group in groups:
+        for fn in TOOL_GROUPS[group]:
+            if fn.__name__ not in registered:
+                server.add_tool(fn)
+                registered.add(fn.__name__)
+    return server
+
+
 if __name__ == "__main__":
     # Fail fast on invalid configuration; stdout is reserved for the stdio protocol
     try:
-        bridge_client.get_settings()
+        groups = load_tool_groups()
+        load_sync_policy()
+        if BRIDGE_TOOL_GROUPS.intersection(groups):
+            bridge_client.get_settings()
     except ConfigError as e:
         print(f"Configuration error: {e}", file=sys.stderr)
         sys.exit(2)
 
-    # Initialize and run the server
+    mcp = build_server(groups)
+    print(
+        f"WhatsApp MCP server: tool groups [{', '.join(groups) or 'none'}], "
+        f"{sum(len(TOOL_GROUPS[g]) for g in groups)} tools enabled",
+        file=sys.stderr,
+    )
     mcp.run(transport='stdio')

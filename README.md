@@ -17,7 +17,8 @@ Here's an example of what you can do when it's connected to Claude.
 - **Fixed `Client outdated (405) connect failure`** — WhatsApp servers reject stale client versions after a few months. The [whatsmeow](https://github.com/tulir/whatsmeow) dependency is kept up to date (currently the 2026-06-09 snapshot) so the bridge can connect.
 - **Updated to the current whatsmeow `context.Context` API** — the bridge code was adapted to the breaking API changes introduced upstream, so it builds cleanly against recent whatsmeow versions.
 - **Dependency refresh** — transitive dependencies (`libsignal`, `go.mau.fi/util`, `golang.org/x/*`, `go-sqlite3`, etc.) updated alongside whatsmeow.
-- **Chat monitoring allowlist** — restrict which chats (1:1, groups, or WhatsApp Channels) the bridge stores, configurable at runtime via REST or MCP tools. See [Chat monitoring & E2E testing](#chat-monitoring--e2e-testing).
+- **Deny-by-default chat storage** — nothing is stored unless `WHATSAPP_CHAT_SYNC_MODE` is set to `allowlist` or `all`; the same policy also filters every read tool. See [Chat storage policy](#chat-storage-policy).
+- **MCP tool groups** — no tools are offered unless enabled via `WHATSAPP_MCP_TOOL_GROUPS`.
 - **`wait_for_message` tool** — block until a new message matching given filters arrives (chat, sender, regex on content), with a timeout. Built for E2E test flows: send a message, then assert on the reply.
 
 > **Maintenance note:** WhatsApp expires old client versions roughly every 3–4 months. If you ever see the 405 error again, update whatsmeow and rebuild:
@@ -62,6 +63,8 @@ This fork will receive improvements over time. Planned and candidate items are t
    go run .
    ```
 
+   By default the bridge stores no messages (`WHATSAPP_CHAT_SYNC_MODE=none`); see [Chat storage policy](#chat-storage-policy) to opt in.
+
    The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
 
    After approximately 20 days, you will might need to re-authenticate.
@@ -82,14 +85,17 @@ This fork will receive improvements over time. Planned and candidate items are t
            "main.py"
          ],
          "env": {
-           "WHATSAPP_BRIDGE_TOKEN": "{{SAME_TOKEN_AS_THE_BRIDGE}}"
+           "WHATSAPP_BRIDGE_TOKEN": "{{SAME_TOKEN_AS_THE_BRIDGE}}",
+           "WHATSAPP_MCP_TOOL_GROUPS": "read",
+           "WHATSAPP_CHAT_SYNC_MODE": "{{SAME_AS_THE_BRIDGE}}",
+           "WHATSAPP_CHAT_ALLOWLIST": "{{SAME_AS_THE_BRIDGE}}"
          }
        }
      }
    }
    ```
 
-   The config file now contains a secret: keep it private and out of version control.
+   The config file now contains a secret: keep it private and out of version control. `WHATSAPP_MCP_TOOL_GROUPS` is opt-in; without it no tools are offered (see [MCP Tools](#mcp-tools)).
 
    For **Claude**, save this as `claude_desktop_config.json` in your Claude Desktop configuration directory at:
 
@@ -120,8 +126,12 @@ Both components are configured through environment variables. [`.env.example`](.
 | `WHATSAPP_BRIDGE_PORT` | bridge | no | `8080` | Port of the REST API (1–65535). |
 | `WHATSAPP_BRIDGE_URL` | MCP server | no | `http://127.0.0.1:8080` | Bridge base URL without path, query, fragment or credentials. Plain `http` only for loopback hosts. |
 | `WHATSAPP_MESSAGES_DB` | MCP server | no | `whatsapp-bridge/store/messages.db` | Message database; relative paths are resolved against the repository root. |
+| `WHATSAPP_CHAT_SYNC_MODE` | bridge + MCP server | no | `none` | `none`, `allowlist` or `all`. See [Chat storage policy](#chat-storage-policy). |
+| `WHATSAPP_CHAT_ALLOWLIST` | bridge + MCP server | no | empty | Comma-separated full chat JIDs for `allowlist` mode. Must be empty with `all`. |
+| `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE` | bridge + MCP server | no | `false` | `true` allows POST/DELETE on `/api/monitor` (within the static allowlist only). |
+| `WHATSAPP_MCP_TOOL_GROUPS` | MCP server | no | empty (no tools) | Comma-separated: `read`, `send`, `media`, `admin`. |
 
-Generate a token with `openssl rand -hex 32` and use the same value for the bridge and the MCP server. Every REST request must carry it as `Authorization: Bearer <token>`; tokens in URLs, query parameters or request bodies are not accepted. The bridge validates its configuration before it opens the session database and exits with code 2 on errors.
+The token is required by the bridge and by the MCP server as soon as any tool group is enabled (also `read`, because every data access first verifies the bridge policy). Without tool groups the MCP server starts without a token and offers no tools. Generate it with `openssl rand -hex 32` and use the same value for the bridge and the MCP server. Every REST request must carry it as `Authorization: Bearer <token>`; tokens in URLs, query parameters or request bodies are not accepted. The bridge validates its configuration before it opens the session database and exits with code 2 on errors.
 
 ### Windows Compatibility
 
@@ -165,7 +175,16 @@ Once connected, you can interact with your WhatsApp contacts through Claude, lev
 
 ### MCP Tools
 
-Claude can access the following tools to interact with WhatsApp:
+Tools are grouped and **none is enabled by default**. Enable groups explicitly (opt-in) with `WHATSAPP_MCP_TOOL_GROUPS`, e.g. `read` or `read,send`. Disabled tools do not appear in `tools/list` and cannot be called. The groups are fixed when the server starts.
+
+| Group | Tools | Notes |
+|---|---|---|
+| `read` | `search_contacts`, `list_messages`, `list_chats`, `get_chat`, `get_direct_chat_by_contact`, `get_contact_chats`, `get_last_interaction`, `get_message_context`, `wait_for_message` | Read `messages.db` read-only, filtered by the chat storage policy. |
+| `send` | `send_message`, `send_file`, `send_audio_message` | Can send to **any** valid recipient (no recipient allowlist yet). |
+| `media` | `download_media` | Only for chats permitted by the storage policy. |
+| `admin` | `monitor_chat`, `unmonitor_chat`, `list_monitored_chats` | Writes additionally require `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE=true` on the bridge. |
+
+Tool reference:
 
 - **search_contacts**: Search for contacts by name or phone number
 - **list_messages**: Retrieve messages with optional filters and context
@@ -179,42 +198,72 @@ Claude can access the following tools to interact with WhatsApp:
 - **send_file**: Send a file (image, video, raw audio, document) to a specified recipient
 - **send_audio_message**: Send an audio file as a WhatsApp voice message (requires the file to be an .ogg opus file or ffmpeg must be installed)
 - **download_media**: Download media from a WhatsApp message and get the local file path
-- **monitor_chat**: Add a chat (person, group, or channel) to the monitoring allowlist
-- **unmonitor_chat**: Remove a chat from the monitoring allowlist
-- **list_monitored_chats**: List the allowlist and whether filtering is active
+- **monitor_chat**: Add a chat from the static allowlist to the dynamic monitoring list
+- **unmonitor_chat**: Remove a chat from the dynamic monitoring list
+- **list_monitored_chats**: Show the storage policy summary and the dynamic monitoring list
 - **wait_for_message**: Block until a new message matching the given filters arrives, or time out
 
-## Chat monitoring & E2E testing
+## Chat storage policy
 
-By default the bridge stores **every** chat. For automated testing (e.g. running E2E tests against a system that replies over WhatsApp) you usually want to watch only specific numbers, groups, or channels. Add entries to the monitoring allowlist and the bridge will store **only** those chats; remove all entries to go back to storing everything.
+The bridge stores messages in `messages.db` only as allowed by `WHATSAPP_CHAT_SYNC_MODE`. The MCP server applies the **same** policy when reading, so data that is not permitted is invisible to the read tools even if it is already in the database.
 
-JIDs can be a bare phone number (normalized to `@s.whatsapp.net`), a group (`...@g.us`), or a WhatsApp Channel (`...@newsletter` — your account must follow the channel to receive its messages).
+**Both processes must use identical policy variables.** Before every call of a `read` or `media` tool, the MCP server fetches `GET /api/policy` from the bridge (authenticated, read-only; returns the policy version, sync mode, monitor-write flag and a SHA-256 fingerprint of the sorted static allowlist — no JIDs). The call is refused if the mode, the allowlist, the monitor-write flag or the policy version differ, or if the bridge is unreachable, rejects the token or answers invalidly. An unverifiable policy is never treated as permission. `wait_for_message` re-verifies the policy every 5 seconds and right before it returns a message, and re-reads the dynamic list on every poll. The fingerprint only detects differences; it is not an anonymisation and is never logged.
 
-The allowlist is configurable through the MCP tools above, or directly via the bridge REST API so your test suite doesn't need to go through an LLM:
+Read access is enforced in three layers inside the MCP server: the policy check above, read-only `messages.db` access through filtered SQLite views, and an SQLite authorizer that rejects direct reads of the underlying tables, `ATTACH`, `PRAGMA`, schema changes and writes. All SQL access goes through `whatsapp-mcp-server/privacy.py`.
+
+| Mode | Stored by the bridge (live messages, own outgoing messages, history sync, chat metadata) | Visible to read tools / `download_media` |
+|---|---|---|
+| `none` (default) | nothing | nothing |
+| `allowlist` | chats in `WHATSAPP_CHAT_ALLOWLIST` (∩ dynamic list, see below) | same set |
+| `all` | every chat WhatsApp delivers — opt-in only, a privacy notice is logged at startup | everything in the database |
+
+Allowlist rules:
+- Entries are full, canonical chat JIDs: `<number>@s.whatsapp.net`, `<lid>@lid`, `<id>@g.us`, `<id>@newsletter`. No wildcards; invalid entries stop the bridge and the MCP server at startup.
+- A phone-number JID and the LID of the same person are **different** identities; list both if WhatsApp uses both for a chat. Allowing a person does not allow groups they are in.
+- An empty list, a database error or an unknown/invalid chat JID means: not stored, not readable. There is no fallback to `all`.
+
+Static vs. dynamic entries (`monitored_jids` table, `/api/monitor`, admin tools):
+- `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE=false` (default): only the static list counts. Existing rows in `monitored_jids` (e.g. from older versions) are ignored. POST/DELETE return `403`.
+- `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE=true`: effective set = static list **∩** dynamic entries. Only chats from the static list can be added (`403` otherwise). Removing the last entry stores nothing — never everything.
+- Neither the REST API nor MCP tools can change the sync mode, the static list or the write flag.
+
+Storing vs. sending: the storage policy is **not** a recipient allowlist. With the `send` group enabled, the MCP server can send to any valid recipient. Sending never changes the storage policy and does not make a chat readable. A recipient allowlist is planned (stage 09).
+
+Existing databases: rows stored under an earlier, more permissive configuration are not deleted, but they are hidden from all read tools and from `download_media` while they are outside the policy. Python opens `messages.db` read-only. **Upgrading changes the default behaviour**: without configuration nothing is stored and no tools are available.
+
+What the policy does *not* do — three different things must be distinguished:
+
+1. **Protocol-level delivery** (not controlled): WhatsApp delivers all messages and the history sync to the linked device. whatsmeow downloads and decrypts the history sync in memory; the history-sync settings (`DeviceProps.HistorySyncConfig`, `ManualHistorySyncDownload`) are deliberately left unchanged for compatibility.
+2. **Technically required session data** (not controlled): whatsmeow keeps keys, contacts/push names, LID mappings and similar data in `whatsapp.db`. This is required for the session to work.
+3. **Optional storage in `messages.db`** (controlled by this policy): message contents, chat names and media metadata.
+
+Example (opt-in, synthetic JIDs):
+
+```bash
+export WHATSAPP_CHAT_SYNC_MODE=allowlist
+export WHATSAPP_CHAT_ALLOWLIST=10000000001@s.whatsapp.net,120000000000000001@g.us
+export WHATSAPP_MCP_TOOL_GROUPS=read        # opt-in; add ",send" to allow sending
+```
+
+With `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE=true`, a test suite can narrow the stored chats via REST:
 
 ```bash
 AUTH="Authorization: Bearer $WHATSAPP_BRIDGE_TOKEN"
-
-# Add a number and a channel to the allowlist
-curl -H "$AUTH" -X POST 127.0.0.1:8080/api/monitor -d '{"jid": "5215512345678", "label": "staging bot"}'
-curl -H "$AUTH" -X POST 127.0.0.1:8080/api/monitor -d '{"jid": "120363123456789@newsletter", "label": "status channel"}'
-
-# Inspect the allowlist
-curl -H "$AUTH" 127.0.0.1:8080/api/monitor
-
-# Remove an entry (empty allowlist = store all chats again)
-curl -H "$AUTH" -X DELETE '127.0.0.1:8080/api/monitor?jid=5215512345678'
+curl -H "$AUTH" 127.0.0.1:8080/api/monitor                                   # policy summary
+curl -H "$AUTH" -X POST 127.0.0.1:8080/api/monitor -d '{"jid": "10000000001@s.whatsapp.net", "label": "test bot"}'
+curl -H "$AUTH" -X DELETE '127.0.0.1:8080/api/monitor?jid=10000000001@s.whatsapp.net'
 ```
 
-A typical E2E assertion combines `send_message` with `wait_for_message`:
+### E2E testing
+
+A typical E2E assertion combines `send_message` with `wait_for_message` (groups `read,send`, the test chat in the allowlist):
 
 1. `send_message` to your system under test
 2. `wait_for_message(chat_jid=..., content_pattern="expected reply", timeout_seconds=30)`
 3. The tool returns the matching message, or a timeout error
 
 Notes:
-- `wait_for_message` only matches messages that arrive *after* the call starts (it uses the database rowid as a baseline, so timestamp formats and timezones don't matter).
-- Filtering happens at ingestion: while the allowlist is active, messages from other chats are **not stored at all**. History sync is filtered the same way.
+- `wait_for_message` only matches permitted messages that arrive *after* the call starts (it uses the database rowid as a baseline, so timestamp formats and timezones don't matter).
 - *Caution:* automating a personal WhatsApp account is against WhatsApp's Terms of Service and bot-like traffic patterns can get a number banned. Use a dedicated test number and keep message volume low.
 
 ### Media Handling Features

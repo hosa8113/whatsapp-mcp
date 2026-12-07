@@ -20,7 +20,9 @@ DEFAULT_TIMEOUT: Tuple[float, float] = (5.0, 30.0)
 # Media upload/download is done synchronously by the bridge.
 MEDIA_TIMEOUT: Tuple[float, float] = (5.0, 300.0)
 
-ALLOWED_PATHS = frozenset({"/api/send", "/api/download", "/api/monitor"})
+ALLOWED_PATHS = frozenset({"/api/send", "/api/download", "/api/monitor", "/api/policy"})
+# The policy check precedes every data access, so it must fail fast.
+POLICY_TIMEOUT: Tuple[float, float] = (2.0, 5.0)
 
 _settings: Optional[BridgeSettings] = None
 

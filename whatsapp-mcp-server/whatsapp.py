@@ -7,9 +7,12 @@ import requests
 import json
 import audio
 import bridge_client
+import privacy
 from config import resolve_messages_db_path
 
 MESSAGES_DB_PATH = resolve_messages_db_path()
+# How often wait_for_message re-verifies the bridge policy while waiting
+WAIT_POLICY_RECHECK_SECONDS = 5.0
 
 @dataclass
 class Message:
@@ -50,7 +53,7 @@ class MessageContext:
 
 def get_sender_name(sender_jid: str) -> str:
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         # First try matching by exact JID
@@ -136,7 +139,7 @@ def list_messages(
 ) -> List[Message]:
     """Get messages matching the specified criteria with optional context."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         # Build base query
@@ -231,7 +234,7 @@ def get_message_context(
 ) -> MessageContext:
     """Get context around a specific message."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         # Get the target message first
@@ -326,7 +329,7 @@ def list_chats(
 ) -> List[Chat]:
     """Get chats matching the specified criteria."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         # Build base query
@@ -394,7 +397,7 @@ def list_chats(
 def search_contacts(query: str) -> List[Contact]:
     """Search contacts by name or phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         # Split query into characters to support partial matching
@@ -442,7 +445,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         page: Page number for pagination (default 0)
     """
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -487,7 +490,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
 def get_last_interaction(jid: str) -> str:
     """Get most recent message involving the contact."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -536,7 +539,7 @@ def get_last_interaction(jid: str) -> str:
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         query = """
@@ -584,7 +587,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     """Get chat metadata by sender phone number."""
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
+        conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
         cursor = conn.cursor()
         
         cursor.execute("""
@@ -742,6 +745,10 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
         The local file path if download was successful, None otherwise
     """
     try:
+        # Media of chats outside the sync policy is never requested from the bridge
+        if not privacy.chat_allowed(MESSAGES_DB_PATH, chat_jid):
+            return None
+
         payload = {
             "message_id": message_id,
             "chat_jid": chat_jid
@@ -817,6 +824,11 @@ def wait_for_message(
     Uses the messages table rowid as a baseline so it only ever matches
     messages that arrive AFTER this call starts, regardless of timestamp
     format or timezone.
+
+    Permissions are re-evaluated while waiting: every poll opens a short-lived
+    connection (fresh dynamic allowlist), the bridge policy is re-verified
+    periodically, and both are checked again right before a message is
+    returned. Any failure denies access.
     """
     import re
     import time as time_module
@@ -828,40 +840,51 @@ def wait_for_message(
         except re.error as e:
             return {"success": False, "message": f"Invalid regex in content_pattern: {e}"}
 
+    query = """
+        SELECT messages.rowid, messages.id, messages.chat_jid, messages.sender,
+               messages.content, messages.timestamp, messages.is_from_me, messages.media_type
+        FROM messages
+        WHERE messages.rowid > ?
+    """
+    filters: list = []
+    if chat_jid:
+        query += " AND messages.chat_jid = ?"
+        filters.append(chat_jid)
+    if sender_phone_number:
+        query += " AND messages.sender = ?"
+        filters.append(sender_phone_number)
+    if from_me is not None:
+        query += " AND messages.is_from_me = ?"
+        filters.append(1 if from_me else 0)
+    query += " ORDER BY messages.rowid ASC"
+
     try:
-        conn = sqlite3.connect(MESSAGES_DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages")
-        baseline_rowid = cursor.fetchone()[0]
+        # Baseline over ALL stored rows, so a permission granted while waiting
+        # cannot expose messages that were stored before this call.
+        baseline_rowid = privacy.max_message_rowid(MESSAGES_DB_PATH)
 
         deadline = time_module.monotonic() + timeout_seconds
+        next_policy_check = time_module.monotonic() + WAIT_POLICY_RECHECK_SECONDS
         while time_module.monotonic() < deadline:
-            query = """
-                SELECT messages.rowid, messages.id, messages.chat_jid, messages.sender,
-                       messages.content, messages.timestamp, messages.is_from_me, messages.media_type
-                FROM messages
-                WHERE messages.rowid > ?
-            """
-            params: list = [baseline_rowid]
-            if chat_jid:
-                query += " AND messages.chat_jid = ?"
-                params.append(chat_jid)
-            if sender_phone_number:
-                query += " AND messages.sender = ?"
-                params.append(sender_phone_number)
-            if from_me is not None:
-                query += " AND messages.is_from_me = ?"
-                params.append(1 if from_me else 0)
-            query += " ORDER BY messages.rowid ASC"
+            if time_module.monotonic() >= next_policy_check:
+                privacy.verify_bridge_policy()
+                next_policy_check = time_module.monotonic() + WAIT_POLICY_RECHECK_SECONDS
 
-            cursor.execute(query, tuple(params))
-            for row in cursor.fetchall():
+            conn = privacy.connect_messages_db(MESSAGES_DB_PATH)
+            try:
+                rows = conn.execute(query, (baseline_rowid, *filters)).fetchall()
+            finally:
+                conn.close()
+
+            for row in rows:
+                baseline_rowid = max(baseline_rowid, row[0])
                 content = row[4] or ""
                 if compiled and not compiled.search(content):
-                    # Don't re-inspect this row on the next iteration
-                    baseline_rowid = max(baseline_rowid, row[0])
                     continue
-                conn.close()
+                # Final check: bridge policy and current chat permission.
+                privacy.verify_bridge_policy()
+                if not privacy.chat_allowed(MESSAGES_DB_PATH, row[2]):
+                    continue
                 return {
                     "success": True,
                     "message": {
@@ -876,10 +899,13 @@ def wait_for_message(
                 }
             time_module.sleep(poll_interval_seconds)
 
-        conn.close()
         return {
             "success": False,
             "message": f"Timed out after {timeout_seconds}s waiting for a matching message",
         }
+    except privacy.PolicyVerificationError as e:
+        return {"success": False, "message": f"Access denied: {e}"}
+    except sqlite3.Error:
+        return {"success": False, "message": "Database error while waiting for a message"}
     except Exception as e:
-        return {"success": False, "message": f"Unexpected error: {str(e)}"}
+        return {"success": False, "message": f"Unexpected error ({type(e).__name__})"}

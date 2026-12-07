@@ -1,0 +1,463 @@
+{
+  "_comment": "Shared test vectors for the chat sync policy. Executed by the Go bridge tests and the Python MCP server tests to keep both implementations identical. All JIDs are synthetic.",
+  "valid_jids": [
+    "10000000001@s.whatsapp.net",
+    "100000000000001@lid",
+    "120000000000000001@g.us",
+    "10000000001-1500000000@g.us",
+    "120000000000000002@newsletter",
+    "010000000001@s.whatsapp.net"
+  ],
+  "invalid_jids": [
+    "",
+    "10000000001",
+    "+10000000001@s.whatsapp.net",
+    "1000 0000001@s.whatsapp.net",
+    "abc@s.whatsapp.net",
+    "@s.whatsapp.net",
+    "10000000001@S.WHATSAPP.NET",
+    "10000000001@c.us",
+    "status@broadcast",
+    "10000000001@broadcast",
+    "10000000001@bot",
+    "10000000001@hosted",
+    "10000000001:5@s.whatsapp.net",
+    "10000000001.0:5@s.whatsapp.net",
+    "10000000001@s.whatsapp.net@g.us",
+    "10000000001-1500000000@s.whatsapp.net",
+    "1-2-3@g.us",
+    "120000000000000001-@g.us",
+    "abc@lid",
+    "*@s.whatsapp.net",
+    "*",
+    "10000000001@*",
+    "١٢٣@s.whatsapp.net",
+    " 10000000001@s.whatsapp.net",
+    "10000000001@s.whatsapp.net\n",
+    "10000000001@s.whatsapp.net "
+  ],
+  "configs": [
+    {
+      "name": "defaults",
+      "env": {},
+      "error": false,
+      "mode": "none",
+      "static": [],
+      "write": false
+    },
+    {
+      "name": "explicit none",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "none"
+      },
+      "error": false,
+      "mode": "none",
+      "static": [],
+      "write": false
+    },
+    {
+      "name": "explicit all",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "all"
+      },
+      "error": false,
+      "mode": "all",
+      "static": [],
+      "write": false
+    },
+    {
+      "name": "allowlist empty",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": ""
+      },
+      "error": false,
+      "mode": "allowlist",
+      "static": [],
+      "write": false
+    },
+    {
+      "name": "allowlist blank",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "   "
+      },
+      "error": false,
+      "mode": "allowlist",
+      "static": [],
+      "write": false
+    },
+    {
+      "name": "allowlist entries with spaces and duplicates",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net, 120000000000000001@g.us,10000000001@s.whatsapp.net"
+      },
+      "error": false,
+      "mode": "allowlist",
+      "static": [
+        "10000000001@s.whatsapp.net",
+        "120000000000000001@g.us"
+      ],
+      "write": false
+    },
+    {
+      "name": "write enabled",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "100000000000001@lid",
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "true"
+      },
+      "error": false,
+      "mode": "allowlist",
+      "static": [
+        "100000000000001@lid"
+      ],
+      "write": true
+    },
+    {
+      "name": "write explicit false",
+      "env": {
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "false"
+      },
+      "error": false,
+      "mode": "none",
+      "static": [],
+      "write": false
+    },
+    {
+      "name": "none keeps list",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "none",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "error": false,
+      "mode": "none",
+      "static": [
+        "10000000001@s.whatsapp.net"
+      ],
+      "write": false
+    },
+    {
+      "name": "uppercase mode",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "ALL"
+      },
+      "error": true
+    },
+    {
+      "name": "mode with space",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": " all"
+      },
+      "error": true
+    },
+    {
+      "name": "unknown mode",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "everything"
+      },
+      "error": true
+    },
+    {
+      "name": "wildcard mode",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "*"
+      },
+      "error": true
+    },
+    {
+      "name": "all with allowlist",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "all",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "error": true
+    },
+    {
+      "name": "invalid entry",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net,10000000002"
+      },
+      "error": true
+    },
+    {
+      "name": "wildcard entry",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "*"
+      },
+      "error": true
+    },
+    {
+      "name": "empty item",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net,,120000000000000001@g.us"
+      },
+      "error": true
+    },
+    {
+      "name": "trailing comma",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net,"
+      },
+      "error": true
+    },
+    {
+      "name": "write yes",
+      "env": {
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "yes"
+      },
+      "error": true
+    },
+    {
+      "name": "write 1",
+      "env": {
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "1"
+      },
+      "error": true
+    },
+    {
+      "name": "write TRUE",
+      "env": {
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "TRUE"
+      },
+      "error": true
+    }
+  ],
+  "decisions": [
+    {
+      "name": "none denies listed chat",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "none",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [
+        "10000000001@s.whatsapp.net"
+      ],
+      "jid": "10000000001@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "default denies",
+      "env": {},
+      "dynamic": [],
+      "jid": "10000000001@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "all allows anything",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "all"
+      },
+      "dynamic": [],
+      "jid": "10000000009@s.whatsapp.net",
+      "allowed": true
+    },
+    {
+      "name": "allowlist allows static",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [],
+      "jid": "10000000001@s.whatsapp.net",
+      "allowed": true
+    },
+    {
+      "name": "allowlist denies other",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [],
+      "jid": "10000000002@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "empty allowlist denies",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist"
+      },
+      "dynamic": [
+        "10000000001@s.whatsapp.net"
+      ],
+      "jid": "10000000001@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "old dynamic entries ignored when write disabled",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [
+        "10000000002@s.whatsapp.net"
+      ],
+      "jid": "10000000002@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "write enabled requires dynamic entry",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net",
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "true"
+      },
+      "dynamic": [],
+      "jid": "10000000001@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "write enabled intersection",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net",
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "true"
+      },
+      "dynamic": [
+        "10000000001@s.whatsapp.net"
+      ],
+      "jid": "10000000001@s.whatsapp.net",
+      "allowed": true
+    },
+    {
+      "name": "dynamic cannot extend static",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net",
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "true"
+      },
+      "dynamic": [
+        "10000000001@s.whatsapp.net",
+        "10000000002@s.whatsapp.net"
+      ],
+      "jid": "10000000002@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "dynamic lookup error denies",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net",
+        "WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE": "true"
+      },
+      "dynamic_error": true,
+      "dynamic": [],
+      "jid": "10000000001@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "phone and lid are distinct",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [],
+      "jid": "10000000001@lid",
+      "allowed": false
+    },
+    {
+      "name": "group not implied by member",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [],
+      "jid": "10000000001-1500000000@g.us",
+      "allowed": false
+    },
+    {
+      "name": "invalid jid denied",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [],
+      "jid": "10000000001",
+      "allowed": false
+    },
+    {
+      "name": "device jid not equal to chat",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [],
+      "jid": "10000000001:5@s.whatsapp.net",
+      "allowed": false
+    },
+    {
+      "name": "case variant denied",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [],
+      "jid": "10000000001@S.WHATSAPP.NET",
+      "allowed": false
+    },
+    {
+      "name": "broadcast denied",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "dynamic": [],
+      "jid": "status@broadcast",
+      "allowed": false
+    }
+  ],
+  "policy_version": 1,
+  "fingerprint_definition": "sha256:hex(SHA-256(\"whatsapp-mcp/chat-allowlist/v1\\n\" + join(sort_bytewise(unique(static JIDs)), \"\\n\")))",
+  "fingerprints": [
+    {
+      "name": "empty",
+      "env": {},
+      "fingerprint": "sha256:d10868bae68c925413084c7b0cc9776d76e3e2de682f0b9e937473231f0dc100"
+    },
+    {
+      "name": "single",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "fingerprint": "sha256:2862d31db96fee8080b717676dad31cef7f168b8ef718bdfebd32ff19f50f3c7"
+    },
+    {
+      "name": "order and duplicates do not matter",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "120000000000000001@g.us, 10000000001@s.whatsapp.net,120000000000000001@g.us"
+      },
+      "fingerprint": "sha256:f4dbd6aac74eff02fa4617aa20b1e3588cb977a3d6c67c6cb28fd645317f92dc"
+    },
+    {
+      "name": "same list reversed",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net,120000000000000001@g.us"
+      },
+      "fingerprint": "sha256:f4dbd6aac74eff02fa4617aa20b1e3588cb977a3d6c67c6cb28fd645317f92dc"
+    },
+    {
+      "name": "phone vs lid differ",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "allowlist",
+        "WHATSAPP_CHAT_ALLOWLIST": "100000000000001@lid"
+      },
+      "fingerprint": "sha256:38fb05af30158072340848ceb112afeda1bcec80530c69c78ebf2a54444f74b7"
+    },
+    {
+      "name": "mode none keeps list fingerprint",
+      "env": {
+        "WHATSAPP_CHAT_SYNC_MODE": "none",
+        "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"
+      },
+      "fingerprint": "sha256:2862d31db96fee8080b717676dad31cef7f168b8ef718bdfebd32ff19f50f3c7"
+    }
+  ]
+}
