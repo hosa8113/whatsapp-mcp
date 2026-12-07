@@ -1,10 +1,18 @@
 import functools
+import os
 import sys
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 import bridge_client
 import privacy
-from config import BRIDGE_TOOL_GROUPS, ConfigError, load_sync_policy, load_tool_groups
+from config import (
+    BRIDGE_TOOL_GROUPS,
+    ConfigError,
+    load_max_upload_bytes,
+    load_sync_policy,
+    load_tool_groups,
+    resolve_media_upload_dir,
+)
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -222,7 +230,8 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the media file to send (image, video, document)
+        media_path: File name (or absolute path) of a regular file directly inside
+                 WHATSAPP_MEDIA_UPLOAD_DIR (image, video, document). Other paths are rejected.
     
     Returns:
         A dictionary containing success status and a status message
@@ -241,7 +250,8 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the audio file to send (will be converted to Opus .ogg if it's not a .ogg file)
+        media_path: File name (or absolute path) of an audio file directly inside WHATSAPP_MEDIA_UPLOAD_DIR
+                 (converted to Opus .ogg if it's not a .ogg file). Other paths are rejected.
     
     Returns:
         A dictionary containing success status and a status message
@@ -368,12 +378,18 @@ def build_server(groups) -> FastMCP:
 
 
 if __name__ == "__main__":
+    # Files created by this process (temporary audio) are private
+    os.umask(0o077)
+
     # Fail fast on invalid configuration; stdout is reserved for the stdio protocol
     try:
         groups = load_tool_groups()
         load_sync_policy()
         if BRIDGE_TOOL_GROUPS.intersection(groups):
             bridge_client.get_settings()
+        if "send" in groups:
+            resolve_media_upload_dir()
+            load_max_upload_bytes()
     except ConfigError as e:
         print(f"Configuration error: {e}", file=sys.stderr)
         sys.exit(2)

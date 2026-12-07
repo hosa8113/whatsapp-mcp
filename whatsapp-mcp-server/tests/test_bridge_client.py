@@ -146,7 +146,7 @@ class MockedRequestTests(BridgeTestCase):
         self.assertNotIn(self.token, url)
 
     def test_header_set_on_all_bridge_calls(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"WHATSAPP_MEDIA_UPLOAD_DIR": tmp}):
             media = Path(tmp) / "file.jpg"
             media.write_bytes(b"x")
             voice = Path(tmp) / "voice.ogg"

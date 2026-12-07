@@ -229,6 +229,44 @@ def load_tool_groups(env: Optional[Mapping[str, str]] = None) -> Tuple[str, ...]
     return tuple(g for g in TOOL_GROUP_NAMES if g in groups)
 
 
+ENV_MEDIA_UPLOAD_DIR = "WHATSAPP_MEDIA_UPLOAD_DIR"
+ENV_MEDIA_MAX_UPLOAD_BYTES = "WHATSAPP_MEDIA_MAX_UPLOAD_BYTES"
+DEFAULT_MEDIA_UPLOAD_DIR = PROJECT_ROOT / "whatsapp-bridge" / "media" / "uploads"
+# Same default and upper bound as the bridge (whatsapp-bridge/runtime_dirs.go)
+DEFAULT_MAX_MEDIA_BYTES = 64 << 20
+MAX_MAX_MEDIA_BYTES = 1 << 30
+
+
+def resolve_media_upload_dir(env: Optional[Mapping[str, str]] = None) -> str:
+    """Absolute upload directory; relative paths are resolved against the repository root.
+
+    Symlinks are not resolved here: the directory itself must not be a symlink.
+    """
+    env = os.environ if env is None else env
+    raw = env.get(ENV_MEDIA_UPLOAD_DIR)
+    if not raw:
+        return str(DEFAULT_MEDIA_UPLOAD_DIR)
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        raise ConfigError(f"{ENV_MEDIA_UPLOAD_DIR} contains control characters")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    path = Path(os.path.normpath(path))
+    if path.parent == path:
+        raise ConfigError(f"{ENV_MEDIA_UPLOAD_DIR} must not be a filesystem root")
+    return str(path)
+
+
+def load_max_upload_bytes(env: Optional[Mapping[str, str]] = None) -> int:
+    env = os.environ if env is None else env
+    raw = env.get(ENV_MEDIA_MAX_UPLOAD_BYTES, "")
+    if not raw:
+        return DEFAULT_MAX_MEDIA_BYTES
+    if not raw.isascii() or not raw.isdigit() or not 1 <= int(raw) <= MAX_MAX_MEDIA_BYTES:
+        raise ConfigError(f"{ENV_MEDIA_MAX_UPLOAD_BYTES} must be an integer between 1 and {MAX_MAX_MEDIA_BYTES} (bytes)")
+    return int(raw)
+
+
 def resolve_messages_db_path(env: Optional[Mapping[str, str]] = None) -> str:
     """Return the absolute path of the message database.
 

@@ -9,10 +9,7 @@ import (
 	"unicode/utf8"
 )
 
-const (
-	maxMonitorBodyBytes = 64 << 10
-	maxMonitorLabelLen  = 100
-)
+const maxMonitorLabelLen = 100
 
 // monitorHandler serves /api/monitor.
 //
@@ -89,9 +86,7 @@ func policyHandler(messageStore *MessageStore) http.HandlerFunc {
 
 func addMonitoredJID(w http.ResponseWriter, r *http.Request, messageStore *MessageStore) {
 	var req MonitoredJID
-	body := http.MaxBytesReader(w, r.Body, maxMonitorBodyBytes)
-	if err := json.NewDecoder(body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "Body must be JSON with a 'jid' field"})
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	jid, err := parseChatJID(normalizeJID(req.JID))

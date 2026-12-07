@@ -11,6 +11,9 @@ whatsapp-bridge/whatsapp-client
 # Anchored on purpose: whatsmeow-patched/store/ is library source code.
 /whatsapp-bridge/store/
 /store/
+# Media runtime directories (downloads and files released for sending)
+/whatsapp-bridge/media/
+/media/
 
 # SQLite databases incl. WAL, SHM and rollback journal
 *.db-wal

@@ -7,6 +7,7 @@ import requests
 import json
 import audio
 import bridge_client
+import media_files
 import privacy
 from config import resolve_messages_db_path
 
@@ -671,12 +672,15 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not media_path:
             return False, "Media path must be provided"
         
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
+        # Only regular files inside WHATSAPP_MEDIA_UPLOAD_DIR (re-checked by the bridge)
+        try:
+            checked_path = media_files.check_upload(media_path)
+        except media_files.MediaFileError as e:
+            return False, str(e)
         
         payload = {
             "recipient": recipient,
-            "media_path": media_path
+            "media_path": checked_path
         }
         
         response = bridge_client.post("/api/send", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
@@ -704,21 +708,17 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not media_path:
             return False, "Media path must be provided"
         
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
-
-        if not media_path.endswith(".ogg"):
-            try:
-                media_path = audio.convert_to_opus_ogg_temp(media_path)
-            except Exception as e:
-                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
-        
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-        
-        response = bridge_client.post("/api/send", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
+        # Non-.ogg input is converted into a temporary 0600 file in the upload
+        # directory, which is removed after the bridge call (also on errors).
+        try:
+            with media_files.voice_message_file(media_path) as voice_path:
+                payload = {
+                    "recipient": recipient,
+                    "media_path": voice_path
+                }
+                response = bridge_client.post("/api/send", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
+        except (media_files.MediaFileError, audio.AudioConversionError) as e:
+            return False, str(e)
         
         # Check if the request was successful
         if response.status_code == 200:

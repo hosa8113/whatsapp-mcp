@@ -49,10 +49,11 @@ func writeUnauthorized(w http.ResponseWriter) {
 
 // newRESTServer builds the HTTP server for the bridge API. All routes on mux
 // are protected by bearer authentication; there is no unauthenticated route.
+// The body size limit applies only after successful authentication.
 func newRESTServer(cfg Config, mux *http.ServeMux) *http.Server {
 	return &http.Server{
 		Addr:              cfg.Addr(),
-		Handler:           requireBearerToken(cfg.Token, mux),
+		Handler:           requireBearerToken(cfg.Token, limitRequestBody(cfg.Limits.MaxRequestBytes, mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		// Media uploads to WhatsApp happen inside the handler, so allow

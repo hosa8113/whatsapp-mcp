@@ -250,7 +250,7 @@ type apiClient struct {
 func newAPI(t *testing.T, s *MessageStore) *apiClient {
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s)
+	registerRESTRoutes(mux, nil, s, nil)
 	return &apiClient{t: t, handler: requireBearerToken(token, mux), token: token}
 }
 

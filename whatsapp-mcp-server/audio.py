@@ -1,110 +1,84 @@
+"""Audio conversion to Ogg Opus voice messages with ffmpeg.
+
+ffmpeg never receives a file path: it reads the already opened and verified
+input descriptor from stdin and writes to stdout, which is copied into the
+output descriptor with a size limit. The input protocol whitelist only
+allows "pipe", so container formats that reference other resources (e.g.
+playlists) cannot make ffmpeg open local files or URLs. No shell is used.
+"""
+
 import os
 import subprocess
-import tempfile
+import threading
 
-def convert_to_opus_ogg(input_file, output_file=None, bitrate="32k", sample_rate=24000):
-    """
-    Convert an audio file to Opus format in an Ogg container.
-    
-    Args:
-        input_file (str): Path to the input audio file
-        output_file (str, optional): Path to save the output file. If None, replaces the
-                                    extension of input_file with .ogg
-        bitrate (str, optional): Target bitrate for Opus encoding (default: "32k")
-        sample_rate (int, optional): Sample rate for output (default: 24000)
-    
-    Returns:
-        str: Path to the converted file
-        
-    Raises:
-        FileNotFoundError: If the input file doesn't exist
-        RuntimeError: If the ffmpeg conversion fails
-    """
-    if not os.path.isfile(input_file):
-        raise FileNotFoundError(f"Input file not found: {input_file}")
-    
-    # If no output file is specified, replace the extension with .ogg
-    if output_file is None:
-        output_file = os.path.splitext(input_file)[0] + ".ogg"
-    
-    # Ensure the output directory exists
-    output_dir = os.path.dirname(output_file)
-    if output_dir and not os.path.exists(output_dir):
-        os.makedirs(output_dir)
-    
-    # Build the ffmpeg command
-    cmd = [
-        "ffmpeg",
-        "-i", input_file,
-        "-c:a", "libopus",
-        "-b:a", bitrate,
-        "-ar", str(sample_rate),
-        "-application", "voip",  # Optimize for voice
-        "-vbr", "on",           # Variable bitrate
-        "-compression_level", "10",  # Maximum compression
-        "-frame_duration", "60",     # 60ms frames (good for voice)
-        "-y",                        # Overwrite output file if it exists
-        output_file
-    ]
-    
+
+class AudioConversionError(Exception):
+    """Conversion failed. The message never contains ffmpeg output or file contents."""
+
+
+FFMPEG_COMMAND = (
+    "ffmpeg",
+    "-hide_banner", "-nostats", "-loglevel", "error",
+    "-protocol_whitelist", "pipe",
+    "-i", "pipe:0",
+    "-map", "0:a:0", "-vn", "-map_metadata", "-1",
+    "-c:a", "libopus",
+    "-b:a", "32k",
+    "-ar", "24000",
+    "-application", "voip",   # Optimize for voice
+    "-vbr", "on",             # Variable bitrate
+    "-compression_level", "10",
+    "-frame_duration", "60",  # 60ms frames (good for voice)
+    "-f", "ogg", "pipe:1",
+)
+
+
+def convert_fd_to_opus_ogg(in_fd: int, out_fd: int, max_output_bytes: int, timeout_seconds: float) -> int:
+    """Convert audio from in_fd into Ogg Opus written to out_fd; returns the output size."""
+    os.lseek(in_fd, 0, os.SEEK_SET)
     try:
-        # Run the ffmpeg command and capture output
-        process = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=True
+        proc = subprocess.Popen(
+            FFMPEG_COMMAND, stdin=in_fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True
         )
-        return output_file
-    except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"Failed to convert audio. You likely need to install ffmpeg {e.stderr}")
+    except FileNotFoundError:
+        raise AudioConversionError("ffmpeg is not installed; send an .ogg Opus file or use send_file") from None
 
+    timed_out = threading.Event()
 
-def convert_to_opus_ogg_temp(input_file, bitrate="32k", sample_rate=24000):
-    """
-    Convert an audio file to Opus format in an Ogg container and store in a temporary file.
-    
-    Args:
-        input_file (str): Path to the input audio file
-        bitrate (str, optional): Target bitrate for Opus encoding (default: "32k")
-        sample_rate (int, optional): Sample rate for output (default: 24000)
-    
-    Returns:
-        str: Path to the temporary file with the converted audio
-        
-    Raises:
-        FileNotFoundError: If the input file doesn't exist
-        RuntimeError: If the ffmpeg conversion fails
-    """
-    # Create a temporary file with .ogg extension
-    temp_file = tempfile.NamedTemporaryFile(suffix=".ogg", delete=False)
-    temp_file.close()
-    
+    def kill_on_timeout():
+        timed_out.set()
+        proc.kill()
+
+    timer = threading.Timer(timeout_seconds, kill_on_timeout)
+    timer.start()
+    total = 0
+    too_large = False
     try:
-        # Convert the audio
-        convert_to_opus_ogg(input_file, temp_file.name, bitrate, sample_rate)
-        return temp_file.name
-    except Exception as e:
-        # Clean up the temporary file if conversion fails
-        if os.path.exists(temp_file.name):
-            os.unlink(temp_file.name)
-        raise e
+        while True:
+            chunk = proc.stdout.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_output_bytes:
+                too_large = True
+                proc.kill()
+                break
+            view = memoryview(chunk)
+            while view:
+                written = os.write(out_fd, view)
+                view = view[written:]
+        returncode = proc.wait()
+    finally:
+        timer.cancel()
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
-
-if __name__ == "__main__":
-    # Example usage
-    import sys
-    
-    if len(sys.argv) < 2:
-        print("Usage: python audio.py input_file [output_file]")
-        sys.exit(1)
-    
-    input_file = sys.argv[1]
-    
-    try:
-        result = convert_to_opus_ogg_temp(input_file)
-        print(f"Successfully converted to: {result}")
-    except Exception as e:
-        print(f"Error: {e}")
-        sys.exit(1)
+    if timed_out.is_set():
+        raise AudioConversionError("audio conversion timed out")
+    if too_large:
+        raise AudioConversionError("converted audio exceeds WHATSAPP_MEDIA_MAX_UPLOAD_BYTES")
+    if returncode != 0 or total == 0:
+        raise AudioConversionError(f"audio conversion failed (ffmpeg exit code {returncode})")
+    return total

@@ -130,8 +130,42 @@ Both components are configured through environment variables. [`.env.example`](.
 | `WHATSAPP_CHAT_ALLOWLIST` | bridge + MCP server | no | empty | Comma-separated full chat JIDs for `allowlist` mode. Must be empty with `all`. |
 | `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE` | bridge + MCP server | no | `false` | `true` allows POST/DELETE on `/api/monitor` (within the static allowlist only). |
 | `WHATSAPP_MCP_TOOL_GROUPS` | MCP server | no | empty (no tools) | Comma-separated: `read`, `send`, `media`, `admin`. |
+| `WHATSAPP_STORE_DIR` | bridge | no | `store` | Session (`whatsapp.db`) and message database (`messages.db`). |
+| `WHATSAPP_MEDIA_DOWNLOAD_DIR` | bridge | no | `media/downloads` | Media downloaded from WhatsApp. |
+| `WHATSAPP_MEDIA_UPLOAD_DIR` | bridge + MCP server | no | `media/uploads` (bridge) / `whatsapp-bridge/media/uploads` (MCP server) | The only directory files may be sent from. |
+| `WHATSAPP_BRIDGE_MAX_REQUEST_BYTES` | bridge | no | `524288` (512 KiB) | Max. REST request body (1 KiB – 16 MiB). |
+| `WHATSAPP_MEDIA_MAX_UPLOAD_BYTES` | bridge + MCP server | no | `67108864` (64 MiB) | Max. size of a file to send (1 B – 1 GiB). |
+| `WHATSAPP_MEDIA_MAX_DOWNLOAD_BYTES` | bridge | no | `67108864` (64 MiB) | Max. size of a downloaded media file (1 B – 1 GiB). |
 
 The token is required by the bridge and by the MCP server as soon as any tool group is enabled (also `read`, because every data access first verifies the bridge policy). Without tool groups the MCP server starts without a token and offers no tools. Generate it with `openssl rand -hex 32` and use the same value for the bridge and the MCP server. Every REST request must carry it as `Authorization: Bearer <token>`; tokens in URLs, query parameters or request bodies are not accepted. The bridge validates its configuration before it opens the session database and exits with code 2 on errors.
+
+### Runtime directories and file security
+
+Relative bridge paths are resolved against the bridge's working directory (normally `whatsapp-bridge/`); relative MCP-server paths against the repository root. Use **absolute paths** when the two processes do not run from this repository. Set `WHATSAPP_MEDIA_UPLOAD_DIR` to the same directory for both.
+
+```text
+whatsapp-bridge/                 (bridge working directory)
+├── store/            0700  WHATSAPP_STORE_DIR
+│   ├── whatsapp.db   0600  WhatsApp session (keys!) – never share or send
+│   ├── messages.db   0600  stored messages (see chat storage policy)
+│   └── *-wal/-shm/-journal  0600  created by SQLite
+└── media/
+    ├── downloads/    0700  WHATSAPP_MEDIA_DOWNLOAD_DIR  downloaded media, 0600 files
+    └── uploads/      0700  WHATSAPP_MEDIA_UPLOAD_DIR    files released for sending
+```
+
+- **Separation:** the three directories must not be equal or nested — checked on the configured paths and again on the real paths after resolving symlinks. They must not be symlinks and must be owned by the current user.
+- **Permissions (Linux/macOS):** both processes run with umask `0077`. Missing directories are created with `0700`; database files are created with `0600` before SQLite opens them, so SQLite's WAL/SHM/journal files inherit `0600`. Too open permissions of exactly these directories and database files are tightened (with a warning); nothing else is changed and nothing is changed recursively. Symlinked or hard-linked database files stop the bridge.
+- **Sending files:** `send_file`/`send_audio_message` only accept a file name or an absolute path **directly** inside the upload directory (no subdirectories). Both the MCP server and — independently — the bridge open the file relative to the directory (Go `os.Root`, Python `dir_fd` + `O_NOFOLLOW`) and check the *opened* file: regular file, exactly one hard link, size limit, not a symlink (also inside the directory), not a FIFO/device/socket/directory. Files that look like databases, sessions or keys (names like `*.db`, `.env`, `*.key`, `*.pem`, `id_*`; SQLite or private-key content) are refused — a heuristic, not a guarantee: never put secrets into the upload directory.
+- **Audio conversion:** ffmpeg reads the already verified file descriptor via stdin (`-protocol_whitelist pipe`, no shell, no file paths) and writes to a new `0600` file in the upload directory that is removed after sending, also on errors. Size (output ≤ upload limit) and run time (120 s) are limited. ffmpeg must be installed for non-`.ogg` audio.
+- **Downloads:** media is streamed to disk and aborted once it exceeds the download limit (the size announced in the message metadata is checked first). File names are generated internally (`<type>-<hash><ext>`); neither the chat JID nor the sender's file name is used as a path. Files are created exclusively with `0600` and never overwrite existing files; downloading the same message again returns the existing file. The original file name is returned as metadata.
+- **Request bodies:** every REST body is limited after authentication; `413` if exceeded (also for chunked bodies), `400` for invalid JSON or data after the JSON object.
+
+Limit rationale: request bodies only carry text and paths (WhatsApp allows 65 536 characters; JSON escaping can need 6 bytes per character → 512 KiB). Media is held in memory for upload by whatsmeow, so 64 MiB bounds RAM per request while covering typical WhatsApp media; raise it deliberately for large documents.
+
+**Windows:** Unix mode bits are not an access control there and the bridge only warns about it. Restrict the runtime directories with NTFS ACLs to your account, e.g. `icacls store /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"` (same for `media`). The MCP server refuses media access on platforms without `O_NOFOLLOW`/`dir_fd`. **WSL:** keep the repository on the Linux filesystem (e.g. `~/…`); on Windows drives (`/mnt/c`) permissions are not enforced and the bridge refuses to start.
+
+Existing installations: the database files stay in `store/` and are not moved. Media previously downloaded to `store/<chat>/…` is not moved or deleted; new downloads go to `media/downloads/`. Files to send must now be copied into the upload directory first.
 
 ### Windows Compatibility
 
@@ -165,7 +199,7 @@ This application consists of two main components:
 
 ### Data Storage
 
-- All message history is stored in a SQLite database within the `whatsapp-bridge/store/` directory
+- Messages permitted by the [chat storage policy](#chat-storage-policy) are stored in a SQLite database within the store directory (default `whatsapp-bridge/store/`); downloaded media goes to the separate download directory (see [Runtime directories and file security](#runtime-directories-and-file-security))
 - The database maintains tables for chats and messages
 - Messages are indexed for efficient searching and retrieval
 
@@ -282,7 +316,7 @@ You can send various media types to your WhatsApp contacts:
 
 #### Media Downloading
 
-By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media and then returns the file path which can be then opened or passed to another tool.
+By default, just the metadata of the media is stored in the local database. The message will indicate that media was sent. To access this media you need to use the download_media tool which takes the `message_id` and `chat_jid` (which are shown when printing messages containing the meda), this downloads the media into the download directory and then returns the file path which can be then opened or passed to another tool. Files to *send* must be placed in the upload directory (`WHATSAPP_MEDIA_UPLOAD_DIR`); downloaded files are not sendable unless you copy them there.
 
 ## Technical Details
 
