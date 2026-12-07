@@ -14,12 +14,13 @@ Here's an example of what you can do when it's connected to Claude.
 
 ## Changes from the original
 
-- **Fixed `Client outdated (405) connect failure`** — WhatsApp servers reject stale client versions after a few months. The [whatsmeow](https://github.com/tulir/whatsmeow) dependency is kept up to date (currently the 2026-06-09 snapshot) so the bridge can connect.
+- **Fixed `Client outdated (405) connect failure`** — WhatsApp servers reject stale client versions after a few months. The [whatsmeow](https://github.com/tulir/whatsmeow) dependency is kept up to date (currently the 2026-10-06 snapshot, vendored in `whatsmeow-patched/`) so the bridge can connect.
 - **Updated to the current whatsmeow `context.Context` API** — the bridge code was adapted to the breaking API changes introduced upstream, so it builds cleanly against recent whatsmeow versions.
 - **Dependency refresh** — transitive dependencies (`libsignal`, `go.mau.fi/util`, `golang.org/x/*`, `go-sqlite3`, etc.) updated alongside whatsmeow.
 - **Deny-by-default chat storage** — nothing is stored unless `WHATSAPP_CHAT_SYNC_MODE` is set to `allowlist` or `all`; the same policy also filters every read tool. See [Chat storage policy](#chat-storage-policy).
 - **Deny-by-default sending** — the bridge sends nothing unless `WHATSAPP_SEND_MODE` is `allowlist` (only to listed recipients) or `all`. The check runs in the bridge for every client. See [Send policy](#send-policy).
 - **MCP tool groups** — no tools are offered unless enabled via `WHATSAPP_MCP_TOOL_GROUPS`.
+- **Readiness, health check and container preparation** — `bridge_ready` only after WhatsApp confirmed the login, authenticated `GET /api/health`, a built-in `whatsapp-client healthcheck` command, token files (`WHATSAPP_BRIDGE_TOKEN_FILE`) and an optional separate message directory (`WHATSAPP_MESSAGES_DIR`). See [Health and readiness](#health-and-readiness).
 - **`wait_for_message` tool** — block until a new message matching given filters arrives (chat, sender, regex on content), with a timeout. Built for E2E test flows: send a message, then assert on the reply.
 
 > **Maintenance note:** WhatsApp expires old client versions roughly every 3–4 months. If you ever see the 405 error again, update whatsmeow and rebuild:
@@ -32,6 +33,22 @@ Here's an example of what you can do when it's connected to Claude.
 ## Roadmap
 
 This fork will receive improvements over time. Planned and candidate items are tracked in [Issues](https://github.com/quauhtlimtz/whatsapp-mcp/issues). Contributions and suggestions are welcome.
+
+### Container architecture (planned, decided)
+
+Docker support is being prepared; no Dockerfile or Compose file exists yet. These decisions are binding for that work:
+
+| # | Decision |
+|---|---|
+| E1 | **Separate networks per account:** a private internal backend network (bridge + MCP server) and an egress network for the bridge only. The MCP server has no direct Internet access, no bridge port is published, no shared network namespace. |
+| E2 | **Podman (rootless) for local development, Docker Engine with Compose v2 in production**, with one Compose-spec configuration and no runtime-specific special cases where avoidable. |
+| E3 | **ffmpeg in the MCP server image** (full audio support), one image variant. |
+| E4 | **Local development under the developer's user; production under a dedicated service user.** The production AI agent gets no access to the Docker daemon and is not in the `docker` group. |
+| E5 | **New pairing in the container** for the first container test (stage 07.5, separately approved); the existing local session is neither migrated, deleted nor logged out. |
+| E6 | **Bind mount of a dedicated upload directory per account**; no mounts of the home directory or the repository; all file checks stay in place. |
+| E7 | **linux/amd64 now, arm64 with CI/CD** (stage 11); no QEMU/binfmt locally. |
+
+Limits that remain: as long as the agent runs as the same OS user as the containers or the bridge (local development), it can read the token, the configuration and the session; container isolation does not change that. Access to the Docker daemon, the `docker` group or the rootless Podman user is equivalent to full access to all accounts. Not implemented yet: the opt-in for plain HTTP from the MCP server to the bridge over the internal backend network (today `http://` is accepted for loopback only, and `WHATSAPP_SEND_MODE=all` needs a loopback bind), and MCP over Streamable HTTP (stage 08).
 
 > *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
 
@@ -122,18 +139,20 @@ Both components are configured through environment variables. [`.env.example`](.
 
 | Variable | Used by | Required | Default | Meaning |
 |---|---|---|---|---|
-| `WHATSAPP_BRIDGE_TOKEN` | bridge + MCP server | yes | – | Bearer token for the bridge REST API. Min. 32 characters (`A-Z a-z 0-9 - . _ ~ + /`). Placeholder values are rejected. |
+| `WHATSAPP_BRIDGE_TOKEN` | bridge + MCP server | yes (or `_FILE`) | – | Bearer token for the bridge REST API. Min. 32 characters (`A-Z a-z 0-9 - . _ ~ + /`). Placeholder values are rejected. |
+| `WHATSAPP_BRIDGE_TOKEN_FILE` | bridge + MCP server | alternative | – | Absolute path of a file with the token (e.g. a Docker/Podman secret). Exactly one of `WHATSAPP_BRIDGE_TOKEN` and `WHATSAPP_BRIDGE_TOKEN_FILE` may be set. See [Token file](#token-file). |
 | `WHATSAPP_BRIDGE_HOST` | bridge | no | `127.0.0.1` | Bind address of the REST API. A non-loopback address must be set explicitly. |
 | `WHATSAPP_BRIDGE_PORT` | bridge | no | `8080` | Port of the REST API (1–65535). |
 | `WHATSAPP_BRIDGE_URL` | MCP server | no | `http://127.0.0.1:8080` | Bridge base URL without path, query, fragment or credentials. Plain `http` only for loopback hosts. |
-| `WHATSAPP_MESSAGES_DB` | MCP server | no | `whatsapp-bridge/store/messages.db` | Message database; relative paths are resolved against the repository root. |
+| `WHATSAPP_MESSAGES_DB` | MCP server | no | `whatsapp-bridge/store/messages.db` | Message database (opened read-only); relative paths are resolved against the repository root. With `WHATSAPP_MESSAGES_DIR`: `<that directory>/messages.db`. |
 | `WHATSAPP_CHAT_SYNC_MODE` | bridge + MCP server | no | `none` | `none`, `allowlist` or `all`. See [Chat storage policy](#chat-storage-policy). |
 | `WHATSAPP_CHAT_ALLOWLIST` | bridge + MCP server | no | empty | Comma-separated full chat JIDs for `allowlist` mode. Must be empty with `all`. |
 | `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE` | bridge + MCP server | no | `false` | `true` allows POST/DELETE on `/api/monitor` (within the static allowlist only). |
 | `WHATSAPP_SEND_MODE` | bridge | no | `none` | `none`, `allowlist` or `all`. See [Send policy](#send-policy). `all` only with a loopback `WHATSAPP_BRIDGE_HOST`. |
 | `WHATSAPP_SEND_ALLOWLIST` | bridge | no | empty | Comma-separated recipients for `allowlist` mode. Must be empty in the other modes. |
 | `WHATSAPP_MCP_TOOL_GROUPS` | MCP server | no | empty (no tools) | Comma-separated: `read`, `send`, `media`, `admin`. |
-| `WHATSAPP_STORE_DIR` | bridge | no | `store` | Session (`whatsapp.db`) and message database (`messages.db`). |
+| `WHATSAPP_STORE_DIR` | bridge | no | `store` | Session (`whatsapp.db`); also the message database (`messages.db`) unless `WHATSAPP_MESSAGES_DIR` is set. |
+| `WHATSAPP_MESSAGES_DIR` | bridge | no | empty (= `WHATSAPP_STORE_DIR`) | Separate directory for `messages.db`. See [Separate message directory](#separate-message-directory). |
 | `WHATSAPP_MEDIA_DOWNLOAD_DIR` | bridge | no | `media/downloads` | Media downloaded from WhatsApp. |
 | `WHATSAPP_MEDIA_UPLOAD_DIR` | bridge + MCP server | no | `media/uploads` (bridge) / `whatsapp-bridge/media/uploads` (MCP server) | The only directory files may be sent from. |
 | `WHATSAPP_BRIDGE_MAX_REQUEST_BYTES` | bridge | no | `524288` (512 KiB) | Max. REST request body (1 KiB – 16 MiB). |
@@ -145,6 +164,19 @@ Both components are configured through environment variables. [`.env.example`](.
 | `WHATSAPP_LOG_TIMEZONE` | bridge + MCP server | no | `Europe/Zurich` | IANA time zone of the ISO-8601 timestamps. |
 
 The token is required by the bridge and by the MCP server as soon as any tool group is enabled (also `read`, because every data access first verifies the bridge policy). Without tool groups the MCP server starts without a token and offers no tools. Generate it with `openssl rand -hex 32` and use the same value for the bridge and the MCP server. Every REST request must carry it as `Authorization: Bearer <token>`; tokens in URLs, query parameters or request bodies are not accepted. The bridge validates its configuration before it opens the session database and exits with code 2 on errors.
+
+#### Token file
+
+`WHATSAPP_BRIDGE_TOKEN_FILE` keeps the token out of the process environment (which `docker inspect` and `/proc/<pid>/environ` show). Bridge, MCP server and `whatsapp-client healthcheck` read it with the same rules:
+
+- Exactly one source: setting both `WHATSAPP_BRIDGE_TOKEN` and `WHATSAPP_BRIDGE_TOKEN_FILE` is a configuration error (the MCP server rejects it even without tool groups; it reads the file only when a tool group needs the token).
+- Absolute path to a **regular file**; the last path component must not be a symlink (directories above it may be); FIFOs, devices, sockets and directories are refused without being opened.
+- Owned by the user running the process, **no group/other permissions** (`0600` or `0400`), exactly one hard link, at most 1024 bytes.
+- The file is checked with `lstat`, opened with `O_NOFOLLOW|O_NONBLOCK` and checked again on the opened descriptor; both must be the same file, so a replacement between check and open is detected.
+- Exactly one trailing newline is removed (as written by `openssl rand -hex 32 > file`); any other whitespace, control or non-ASCII character is rejected by the normal token validation (length, character set, placeholders, variety).
+- Errors name the variable, never the token or the path. The token is read once at startup; to rotate it, write a new file and restart bridge and MCP server. No token is ever generated or rotated automatically.
+
+Container runtimes (expected behaviour, **not yet tested** — open item for stages 07.4/07.5): a Docker Compose file secret (without Swarm) is a bind mount that keeps the owner and mode of the host file, so the host file must belong to the container's UID (planned: 10001) with mode `0400`/`0600`. Rootless Podman maps the host user to `root` inside the container, so a file owned by the host user appears `root`-owned and is refused; it then needs `podman unshare chown 10001:10001 <file>` or explicit secret `uid`/`gid`/`mode` options. The rules above are not relaxed for any runtime.
 
 ### Runtime directories and file security
 
@@ -161,7 +193,7 @@ whatsapp-bridge/                 (bridge working directory)
     └── uploads/      0700  WHATSAPP_MEDIA_UPLOAD_DIR    files released for sending
 ```
 
-- **Separation:** the three directories must not be equal or nested — checked on the configured paths and again on the real paths after resolving symlinks. They must not be symlinks and must be owned by the current user.
+- **Separation:** the runtime directories (three, or four with `WHATSAPP_MESSAGES_DIR`) must not be equal or nested — checked on the configured paths and again on the real paths after resolving symlinks. They must not be symlinks and must be owned by the current user.
 - **Permissions (Linux/macOS):** both processes run with umask `0077`. Missing directories are created with `0700`; database files are created with `0600` before SQLite opens them, so SQLite's WAL/SHM/journal files inherit `0600`. Too open permissions of exactly these directories and database files are tightened (with a warning); nothing else is changed and nothing is changed recursively. Symlinked or hard-linked database files stop the bridge.
 - **Sending files:** `send_file`/`send_audio_message` only accept a file name or an absolute path **directly** inside the upload directory (no subdirectories). Both the MCP server and — independently — the bridge open the file relative to the directory (Go `os.Root`, Python `dir_fd` + `O_NOFOLLOW`) and check the *opened* file: regular file, exactly one hard link, size limit, not a symlink (also inside the directory), not a FIFO/device/socket/directory. Files that look like databases, sessions or keys (names like `*.db`, `.env`, `*.key`, `*.pem`, `id_*`; SQLite or private-key content) are refused — a heuristic, not a guarantee: never put secrets into the upload directory.
 - **Audio conversion:** ffmpeg reads the already verified file descriptor via stdin (`-protocol_whitelist pipe`, no shell, no file paths) and writes to a new `0600` file in the upload directory that is removed after sending, also on errors. Size (output ≤ upload limit) and run time (120 s) are limited. ffmpeg must be installed for non-`.ogg` audio.
@@ -173,6 +205,21 @@ Limit rationale: request bodies only carry text and paths (WhatsApp allows 65 53
 **Windows:** Unix mode bits are not an access control there and the bridge only warns about it. Restrict the runtime directories with NTFS ACLs to your account, e.g. `icacls store /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"` (same for `media`). The MCP server refuses media access on platforms without `O_NOFOLLOW`/`dir_fd`. **WSL:** keep the repository on the Linux filesystem (e.g. `~/…`); on Windows drives (`/mnt/c`) permissions are not enforced and the bridge refuses to start.
 
 Existing installations: the database files stay in `store/` and are not moved. Media previously downloaded to `store/<chat>/…` is not moved or deleted; new downloads go to `media/downloads/`. Files to send must now be copied into the upload directory first.
+
+#### Separate message directory
+
+Without `WHATSAPP_MESSAGES_DIR` nothing changes (legacy layout above: `whatsapp.db` and `messages.db` in `WHATSAPP_STORE_DIR`). With it, the message database gets its own directory, so it can be given to the MCP server (later as a read-only container mount) without the session keys:
+
+```text
+/data/session/        0700  WHATSAPP_STORE_DIR       whatsapp.db (+ -wal/-shm/-journal)   bridge only
+/data/messages/       0700  WHATSAPP_MESSAGES_DIR    messages.db (+ -journal)             bridge rw, MCP read-only
+/data/media/uploads/  0700  WHATSAPP_MEDIA_UPLOAD_DIR                                     bridge + MCP
+/data/media/downloads/0700  WHATSAPP_MEDIA_DOWNLOAD_DIR                                   bridge
+```
+
+- The messages directory must not be equal to, inside of, or a parent of any other runtime directory (also after resolving symlinks), so a mount of it can never contain the session. Setting it to the store directory is rejected; leave it unset for the legacy layout.
+- SQLite keeps its side files next to each database; `messages.db` keeps the rollback journal (`journal_mode=delete`, no WAL), which the MCP server can read through a read-only mount (`mode=ro`, verified with a synthetic database in a `0500` directory).
+- **No automatic migration.** The bridge never moves, copies or overwrites a database. If `WHATSAPP_MESSAGES_DIR` is set while a `messages.db` (or its side files) still exists in the store directory, or a `whatsapp.db` exists in the messages directory, the bridge refuses to start before creating any file. To switch an existing installation, stop the bridge, move `messages.db` yourself, set both variables (`WHATSAPP_MESSAGES_DB` for the MCP server) and start again.
 
 ### Building the bridge
 
@@ -439,9 +486,10 @@ time=2026-12-07T14:05:13.001+01:00 level=WARN component=bridge event=rest_reques
 | Send media incl. upload, download media | 5 min (context deadline) | bridge handler |
 | Group name lookup / contact lookup | 15 s / 5 s | bridge event handling |
 | Single SQLite statement (bridge) | 10 s, lock wait 5 s | `…Context` calls, `_busy_timeout` |
-| Waiting for the WhatsApp connection at start | 60 s | bridge start |
+| Waiting for the confirmed WhatsApp login at start | 60 s | bridge start |
 | QR pairing | 3 min | bridge start |
 | Graceful shutdown | 15 s, then running operations are cancelled | bridge |
+| `whatsapp-client healthcheck` | 3 s in total | health check command |
 | MCP → bridge, text/monitor | connect 5 s, read 75 s, **total 80 s** | `bridge_client.py` |
 | MCP → bridge, media | connect 5 s, read 320 s, **total 330 s** | `bridge_client.py` |
 | MCP → bridge, policy check | connect 2 s, read 5 s, **total 8 s** | `bridge_client.py` |
@@ -480,12 +528,63 @@ At most `WHATSAPP_MEDIA_MAX_CONCURRENT` (default 2) media uploads or downloads r
 
 ### Graceful shutdown
 
-On `SIGINT`/`SIGTERM` the bridge stops accepting requests, lets running requests finish for up to 15 s, then cancels remaining operations, closes the HTTP server, **disconnects** the WhatsApp socket and closes the databases. It never logs out: the linked device and the session stay valid. Leftover temporary download files (`.partial-*`) are removed at start and shutdown.
+On `SIGINT`/`SIGTERM` the bridge first reports `stopping` (not ready), then stops accepting requests, lets running requests finish for up to 15 s, then cancels remaining operations, closes the HTTP server, **disconnects** the WhatsApp socket and closes the databases. It never logs out: the linked device and the session stay valid. Leftover temporary download files (`.partial-*`) are removed at start and shutdown.
 
 ### Pairing and headless operation
 
 - **Unpaired** device: the QR code is shown only if stdout is an interactive terminal (TTY). It is written to stdout, never to the logs. Without a terminal the bridge logs `pairing_requires_terminal` and exits with code 1 **before** connecting to WhatsApp. Pair once interactively, e.g. `go run .` in a terminal (later: `docker compose run --rm -it bridge`).
 - **Paired** device: the bridge starts without any terminal — suitable for Docker, systemd and automatic restarts. No QR code is shown, and stdout stays empty.
+- The REST listener opens **before** WhatsApp is contacted (a port conflict stops the bridge without any connection attempt), so `GET /api/health` answers `503` with `pairing` or `connecting` until the login is confirmed.
+
+### Health and readiness
+
+The bridge distinguishes:
+
+| Question | Signal |
+|---|---|
+| Does the process live? | any HTTP answer, including `401` |
+| Does the REST API accept requests? | `rest: true` |
+| Is WhatsApp connected and authenticated? | `whatsapp: "connected"` |
+| Ready? | `ready: true` = REST accepts requests **and** WhatsApp confirmed the login of the current connection |
+
+WhatsApp states (`whatsapp` field):
+
+| State | Meaning |
+|---|---|
+| `connecting` | start or reconnect; socket may exist, login not confirmed |
+| `pairing` | unpaired device waits for the QR scan (interactive start only) |
+| `connected` | WhatsApp confirmed the login (`events.Connected`, emitted after the server's connect success) and the client still reports an open, logged-in socket |
+| `degraded` | connected, but keepalive pings fail (`KeepAliveTimeout`); back to `connected` on `KeepAliveRestored` |
+| `disconnected` | connection lost or refused (`Disconnected`, `StreamReplaced`, `TemporaryBan`, `ClientOutdated`, `ConnectFailure`, CAT refresh error); whatsmeow may reconnect automatically |
+| `logged_out` | the device was unlinked (`LoggedOut`); final until re-pairing |
+| `stopping` | shutdown started; final |
+
+An open socket alone is never `connected`: `IsConnected()` is true before the login, and whatsmeow's `IsLoggedIn()` stays true after a socket drop until the next stream error. The bridge therefore takes the state from the events and additionally re-checks both local client flags on every health request (no network, no database): a socket that dropped without an event is reported as `disconnected`. A `Connected` event that arrives after its socket is already gone is ignored. `logged_out` and `stopping` cannot be left by late events. Readiness is a point-in-time statement; it does not guarantee that a particular message is delivered.
+
+**Log events:** `bridge_ready first=true` when the bridge is ready for the first time, `bridge_ready first=false` each time readiness returns after a reconnect, `bridge_not_ready whatsapp=<state>` when it is lost (including shutdown). Before this change, `bridge_ready` was logged as soon as the socket was open. Additionally `whatsapp_connection_lost reason=<stream_replaced|temporary_ban|client_outdated|connect_failure|cat_refresh_failed>` and `whatsapp_keepalive_restored`. If the login is not confirmed within 60 s of the start, the bridge exits with `whatsapp_connect_failed` (code 1), as before.
+
+**`GET /api/health`** requires the bearer token like every route (`401` without it, the state is not revealed). It returns `200` when ready and `503` otherwise; the body always describes the state and contains nothing else — no IDs, phone numbers, JIDs, session data, paths, fingerprints or library errors. It does not query a database or WhatsApp and has no side effects. Synthetic examples:
+
+```json
+{"live":true,"rest":true,"whatsapp":"connected","ready":true,"policy_version":2}
+{"live":true,"rest":true,"whatsapp":"connecting","ready":false,"policy_version":2}
+```
+
+**`whatsapp-client healthcheck`** queries this endpoint from inside the same host or container, so a distroless image needs no curl, wget or shell:
+
+- It reads the same configuration as the bridge (`WHATSAPP_BRIDGE_HOST`/`_PORT`, `WHATSAPP_BRIDGE_TOKEN` or `_FILE`); the token is never a command-line argument and never printed. It opens no session or database, creates no directory and never contacts WhatsApp.
+- There is no URL option. The target is derived from the bind host: loopback as configured, `localhost` → `127.0.0.1`, a wildcard bind (`0.0.0.0`, `::`) → loopback, otherwise only an address assigned to a local interface (a host name must resolve to one). Anything else is refused (`invalid_target`), so the token never leaves the host even if DNS points elsewhere.
+- No proxy, no redirects (a `3xx` is a failure), no keep-alive, 4 KiB response limit, 3 s in total.
+- The answer must be `200` or `503` with exactly the documented fields, a known state, `policy_version` 2 and `ready == (rest && whatsapp == "connected")`; anything else is a failure (fail closed).
+
+| Exit code | Meaning | Output on stderr (synthetic) |
+|---|---|---|
+| `0` | ready | `healthcheck: ready` |
+| `1` | not ready (`503`) | `healthcheck: not ready (rest=true whatsapp=connecting)` |
+| `1` | `401`, timeout, connection error, invalid/contradictory/too large answer, redirect, invalid target | `healthcheck: failed: unauthorized` (or `timeout`, `connection_failed`, `invalid_response`, `inconsistent_response`, `response_too_large`, `unexpected_status`, `invalid_target`) |
+| `1` | invalid configuration or arguments | `healthcheck: configuration error: <variable name and rule, no values>` |
+
+Exit code `2` is not used because Docker reserves it for health checks. `whatsapp-client` with an unknown subcommand or argument exits with `2` and does not start the bridge.
 
 ### Dependency security status
 
