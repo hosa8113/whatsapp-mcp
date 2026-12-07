@@ -416,6 +416,10 @@ On `SIGINT`/`SIGTERM` the bridge stops accepting requests, lets running requests
 - **Unpaired** device: the QR code is shown only if stdout is an interactive terminal (TTY). It is written to stdout, never to the logs. Without a terminal the bridge logs `pairing_requires_terminal` and exits with code 1 **before** connecting to WhatsApp. Pair once interactively, e.g. `go run .` in a terminal (later: `docker compose run --rm -it bridge`).
 - **Paired** device: the bridge starts without any terminal — suitable for Docker, systemd and automatic restarts. No QR code is shown, and stdout stays empty.
 
+### Dependency security status
+
+The MCP server uses `requests` ≥ 2.34.2 and `urllib3` ≥ 2.8.0, which fix all advisories known for the previous versions (2.32.3 and 2.3.0). `pip-audit` and `osv-scanner` still report advisories for the MCP SDK and its HTTP stack (`mcp`, `starlette`, `anyio`, `h11`), and for `certifi`, `idna`, `pygments` and `python-dotenv`. The server only uses the stdio transport and talks plain HTTP to the bridge on loopback, so the affected HTTP-server, TLS and CLI code paths are not expected to be reachable in local use; these packages will be updated with a full re-audit before remote use. The bridge's remaining `golang.org/x/net` findings concern HTTP/2 code that the loopback HTTP/1.1 API does not use.
+
 ## Technical Details
 
 1. Claude sends requests to the Python MCP server
