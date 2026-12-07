@@ -1,0 +1,271 @@
+# AGENTS.md
+
+Binding working instructions for AI coding agents (OpenCode, Claude Code and others) in this repository. Read this file completely before changing anything. User-facing documentation lives in [README.md](README.md) and [.env.example](.env.example); this file does not repeat it, it tells you how to work here.
+
+## 1. Project
+
+**whatsapp-mcp** is a self-hosted WhatsApp MCP server: an AI client (via the Model Context Protocol) can read permitted WhatsApp chats and send messages to permitted recipients through a personal WhatsApp account linked as a companion device.
+
+Fork lineage: [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) (original) → [quauhtlimtz/whatsapp-mcp](https://github.com/quauhtlimtz/whatsapp-mcp) (maintained fork: whatsmeow updates, `wait_for_message`, interactive replies) → this fork, which adds the security hardening described below. Git remotes `original`, `upstream` and `deployment-reference` are fetch-only; push goes to `origin` only.
+
+| Component | Status |
+|---|---|
+| Go bridge (`whatsapp-bridge/`): whatsmeow client, SQLite storage, authenticated REST API | implemented |
+| Python MCP server (`whatsapp-mcp-server/`): MCP tools over **stdio** | implemented |
+| `whatsmeow-patched/`: vendored whatsmeow source (2026-10-06 snapshot), used through a `replace` directive in `go.mod` | implemented, external code |
+| Deny-by-default chat storage, deny-by-default sending with a recipient allowlist, MCP tool groups | implemented |
+| MCP Streamable HTTP transport | **planned** (stage 08) |
+| Docker / Docker Compose operation, several isolated accounts | **planned** (stage 07) |
+| Native multi-account support in one bridge | **planned, optional** (stage 14) |
+
+**Risk:** whatsmeow uses the *unofficial* WhatsApp Web multi-device protocol. Accounts can be temporarily or permanently banned, and WhatsApp regularly rejects outdated client versions (`Client outdated (405)`). Use a dedicated test account for experiments.
+
+## 2. Repository layout
+
+```text
+.
+├── AGENTS.md, README.md, .env.example, INTERACTIVE-REPLIES.md (Spanish notes on interactive replies)
+├── testdata/
+│   ├── sync_policy_vectors.json       shared Go/Python vectors: chat JIDs, policy configs, fingerprints, policy_version
+│   └── mcp_tool_schemas_baseline.json frozen MCP tool input schemas (signature regression test)
+├── whatsapp-bridge/                   Go module "whatsapp-client" (package main)
+│   ├── main.go            startup, whatsmeow events, message store, sendWhatsAppMessageEx, REST route table
+│   ├── config.go          env configuration and validation (host, port, token, policies, dirs, limits, log)
+│   ├── auth.go            bearer-token middleware (constant-time), HTTP server construction
+│   ├── httpbody.go        request body limit, strict single-object JSON decoding
+│   ├── requestlog.go      server-generated request IDs, request logging with fixed route names
+│   ├── logging.go         slog setup, whatsmeow log adapter (no library text, mapped events only)
+│   ├── lifecycle.go       pairing (TTY only), connect wait, graceful shutdown
+│   ├── timeouts.go        all timeouts; send outcomes sent/failed/unknown/denied and their HTTP codes
+│   ├── sync_policy.go     chat storage policy (WHATSAPP_CHAT_*), chat JID parsing, policySemanticsVersion
+│   ├── send_policy.go     SendPolicy, normalizeRecipient (the only recipient parser), send allowlist fingerprint
+│   ├── send_handler.go    POST /api/send and POST /api/send/check, injectable dependencies for tests
+│   ├── monitor.go         /api/monitor (dynamic monitoring list), GET /api/policy
+│   ├── media_files.go     upload reads via os.Root, download writes, limits, concurrency slots
+│   ├── runtime_dirs.go    runtime directories, private permissions, overlap/symlink/hard-link checks
+│   ├── fileperm_unix.go / fileperm_other.go   umask, owner and link-count helpers per platform
+│   └── *_test.go          Go tests (synthetic data only)
+├── whatsapp-mcp-server/               Python 3.11 project managed with uv
+│   ├── main.py            MCP tool functions, TOOL_GROUPS, build_server, effective_groups, stdio entry point
+│   ├── config.py          env configuration (shared names with the bridge), chat policy mirror, POLICY_VERSION
+│   ├── bridge_client.py   the only HTTP client to the bridge: token header, fixed paths, no redirects/proxies, deadlines, size limit
+│   ├── privacy.py         policy verification against GET /api/policy, read-only filtered access to messages.db
+│   ├── send_guard.py      send-tool registration from send_mode, /api/send/check pre-check, refusal texts
+│   ├── whatsapp.py        tool implementations (SQLite reads, bridge calls)
+│   ├── media_files.py     upload file checks (dir_fd, O_NOFOLLOW), temporary voice files
+│   ├── audio.py           ffmpeg conversion via file descriptors (no paths, no shell)
+│   ├── regex_guard.py     isolated regex worker for wait_for_message (time, CPU, memory, parent-death limits)
+│   ├── app_logging.py     privacy-preserving stderr logging
+│   ├── pyproject.toml, uv.lock, .python-version
+│   └── tests/             unittest suite; fakes.py and synthetic_db.py provide synthetic doubles
+└── whatsmeow-patched/                 external library source; do not modify (see §9)
+```
+
+Not versioned, never commit: `whatsapp-bridge/store/` (session `whatsapp.db` with keys, `messages.db`), `whatsapp-bridge/media/`, the built binary `whatsapp-bridge/whatsapp-client`, `whatsapp-mcp-server/.venv/`, `.opencode/` (local client configuration), any `.env` with real values. Generated but versioned: `go.sum`, `uv.lock` (change only through approved dependency work).
+
+## 3. Architecture rules (binding)
+
+1. **The Go bridge is the security boundary.** Every authorization decision that protects WhatsApp (sending, storing, media access) is enforced in the bridge. The Python MCP server is the MCP integration layer; its checks are additional, never the only ones.
+2. **No bypass of the bridge.** Python never talks to WhatsApp directly. It reaches the bridge only through `bridge_client.py` (fixed `ALLOWED_PATHS`) and reads `messages.db` only read-only through `privacy.py`.
+3. **Order in REST handlers:** authentication (middleware for the whole mux) → bounded body decoding → syntax checks → recipient normalization → policy decision → only then media slots, file reads, uploads and WhatsApp calls. A refused request must have no side effects.
+4. **One recipient parser.** `normalizeRecipient` in `send_policy.go` is used for `WHATSAPP_SEND_ALLOWLIST` and for every request. Do not add a second parser or pass unnormalized recipients to `sendWhatsAppMessageEx`.
+5. **Storage and sending are independent.** The chat allowlist never permits sending; the send allowlist never permits storing or reading. Do not couple them.
+6. **Deny by default.** Unset or empty configuration means: nothing stored, nothing readable, nothing sent, no MCP tools. Errors, unknown values and unverifiable policies deny; never fall back to "all".
+7. **Explicit tool groups.** Tools are registered only for groups in `WHATSAPP_MCP_TOOL_GROUPS` (`read`, `send`, `media`, `admin`). No wildcard, no implicit group. Send tools additionally require the bridge to report `send_mode` `allowlist` or `all` at startup.
+8. **Identities are distinct.** A phone-number JID, a LID and a group JID are different recipients and chats. Never map one to another automatically, never derive group permissions from members.
+9. **No automatic retries of sends.** `unknown` (HTTP 504, read/total timeout, connection lost after sending) means *possibly delivered*. Report it; never resend. `denied`/`invalid_recipient` and a failed connection attempt mean *definitely not sent*.
+10. **No confidential data in logs** (see §4). Request IDs are generated by the bridge; incoming `X-Request-ID` is ignored.
+11. **Policy versions must match.** `GET /api/policy` carries `policy_version` (currently 2, `policySemanticsVersion` in `sync_policy.go`, `POLICY_VERSION` in `config.py`, `testdata/sync_policy_vectors.json`). Change all three together whenever the meaning of policy fields or fingerprints changes.
+12. **Build and deploy bridge and MCP server from the same commit.** Mixed versions are unsupported. A bridge built before commit `8ac88a2` does not enforce the send policy and sends to any recipient for every token holder: never operate it.
+
+## 4. Security mechanisms and their limits
+
+Implemented (details in README):
+
+- **REST authentication:** `Authorization: Bearer <token>` on every route, compared in constant time; the token is validated at startup (length, charset, no placeholders). Tokens are never accepted in URLs or bodies.
+- **Configuration validation:** invalid values stop the bridge (exit code 2) before the session database is opened; error messages name variables and entry positions, never values.
+- **Network:** default bind `127.0.0.1`; non-loopback must be configured explicitly and is logged. The REST API is plain HTTP and intended for loopback only.
+- **Chat sync policy** (`WHATSAPP_CHAT_SYNC_MODE`, `WHATSAPP_CHAT_ALLOWLIST`, `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE`): controls storage in `messages.db` and, mirrored in Python, every read. Python verifies the bridge policy before each data access.
+- **Send policy** (`WHATSAPP_SEND_MODE`, `WHATSAPP_SEND_ALLOWLIST`): decided in the bridge for every `POST /api/send`; `POST /api/send/check` gives the same decision without side effects; refusals are `403 denied` or `400 invalid_recipient`.
+- **Files:** uploads only directly inside `WHATSAPP_MEDIA_UPLOAD_DIR`, opened relative to the directory (`os.Root` in Go, `dir_fd` + `O_NOFOLLOW` in Python); regular files with one hard link only; database/key-looking files refused (heuristic). Downloads use generated names, exclusive `0600` creation, size limits.
+- **Runtime directories:** `0700` directories, `0600` database files, umask `0077`, owner checks, no symlinks, no overlap; symlinked or hard-linked database files stop the bridge.
+- **Limits:** request body (default 512 KiB), upload/download size (default 64 MiB), concurrent media operations (default 2), response size and total deadline in the Python client, timeouts as context deadlines (`timeouts.go`, `bridge_client.py`).
+- **Regex worker:** `wait_for_message` patterns run in a separate process with empty environment, 1 s per match, `RLIMIT_CPU`, `RLIMIT_AS` and (Linux) `PR_SET_PDEATHSIG`, set inside the worker.
+- **Errors and logs:** fixed error categories instead of library/exception text; whatsmeow text is never logged; stdout is reserved (MCP protocol / QR code).
+- **Shutdown:** `SIGINT`/`SIGTERM` drain requests (15 s), cancel operations, disconnect without logout, close databases, remove `.partial-*` files.
+
+Known limits — state them, do not paper over them:
+
+- **Same OS user is not isolation.** An agent with shell access under the bridge's user can read the token, change the configuration and restart the bridge. The send policy protects against API clients, not against OS-level access. Separation is planned for stage 07.
+- **Client-side `ask` permissions are not a security boundary.** The MCP client answers them; OpenCode with `session.permissions: "autoaccept"` approves every request automatically (observed in practice). Use client rules only as an additional `deny`.
+- **The recipient allowlist is not rate limiting.** An allowed recipient (or an allowed group with all its members) can receive any number of messages; rate limiting is planned (stage 09).
+- **Regex resource limits are not a sandbox.** The worker keeps the user's filesystem and network permissions; macOS has no parent-death signal, Windows none of the limits.
+- **Unofficial WhatsApp protocol:** ban risk and forced client updates (see §1).
+- Send-allowlist changes need a bridge restart; send-tool registration is decided once at MCP server startup.
+- `bridge_ready` is currently logged when the socket is connected, before the login is confirmed (to be fixed in stage 07).
+
+Never claim more protection than the code provides.
+
+## 5. Configuration
+
+Configuration comes only from environment variables; nothing is loaded from files automatically. Complete reference: README → *Configuration*, *Chat storage policy*, *Send policy*; template: `.env.example`.
+
+| Variable | Read by | Default | Note |
+|---|---|---|---|
+| `WHATSAPP_BRIDGE_TOKEN` | both | – | required by the bridge; by the MCP server as soon as any tool group is enabled |
+| `WHATSAPP_BRIDGE_HOST`, `WHATSAPP_BRIDGE_PORT` | bridge | `127.0.0.1`, `8080` | |
+| `WHATSAPP_BRIDGE_URL`, `WHATSAPP_MESSAGES_DB` | MCP server | `http://127.0.0.1:8080`, `whatsapp-bridge/store/messages.db` | plain `http` only for loopback |
+| `WHATSAPP_CHAT_SYNC_MODE` | both (must match) | `none` | `none`, `allowlist`, `all` |
+| `WHATSAPP_CHAT_ALLOWLIST` | both (must match) | empty | canonical chat JIDs |
+| `WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE` | both (must match) | `false` | |
+| `WHATSAPP_SEND_MODE` | bridge | `none` | `none`, `allowlist`, `all` (`all` only on loopback) |
+| `WHATSAPP_SEND_ALLOWLIST` | bridge | empty | recipients; only allowed with `allowlist`; empty list = nobody |
+| `WHATSAPP_MCP_TOOL_GROUPS` | MCP server | empty | `read`, `send`, `media`, `admin` |
+| `WHATSAPP_STORE_DIR`, `WHATSAPP_MEDIA_DOWNLOAD_DIR` | bridge | `store`, `media/downloads` | |
+| `WHATSAPP_MEDIA_UPLOAD_DIR` | both (same directory) | `media/uploads` | |
+| `WHATSAPP_BRIDGE_MAX_REQUEST_BYTES`, `WHATSAPP_MEDIA_MAX_UPLOAD_BYTES`, `WHATSAPP_MEDIA_MAX_DOWNLOAD_BYTES`, `WHATSAPP_MEDIA_MAX_CONCURRENT` | bridge (upload limit also MCP server) | 512 KiB, 64 MiB, 64 MiB, 2 | |
+| `WHATSAPP_LOG_LEVEL`, `WHATSAPP_LOG_FORMAT`, `WHATSAPP_LOG_TIMEZONE` | both | `INFO`, `text`, `Europe/Zurich` | |
+
+Intended production use: **automatic sending to allowed recipients** (`WHATSAPP_SEND_MODE=allowlist`) without a manual confirmation per message. A server-side per-message approval is an optional future extension, not a requirement.
+
+In code, docs, tests and examples use only synthetic values (e.g. `10000000001`, `100000000000001@lid`, `120000000000000001@g.us`, `openssl rand -hex 32` as a token instruction). Never write real tokens, phone numbers, JIDs, names or personal paths into the repository.
+
+## 6. Development guidelines
+
+**Go** (bridge)
+- Follow the existing style; run `gofmt`. Tested toolchain: **Go 1.26.11** (`go.mod` declares `go 1.26.0`; older patch releases have known stdlib vulnerabilities). CGO is required (`go-sqlite3`).
+- Bound every WhatsApp, SQLite and HTTP operation with a context deadline from `timeouts.go`; derive request work from `r.Context()`.
+- Handle every error explicitly; expose only categories (`errorCategory`), never raw library errors, to responses or logs.
+- Keep shared state race-free; the race detector must pass.
+- Keep security decisions in their central place (`SendPolicy`, `SyncPolicy`, `requireBearerToken`, `MediaDirs`); keep handler dependencies injectable so tests can prove "no side effect".
+- No new dependencies without approval.
+
+**Python** (MCP server)
+- Python **3.11** (`.python-version`, `requires-python >=3.11`); dependencies only through **uv** (`pyproject.toml`, `uv.lock`).
+- Type annotations for new public functions; configuration only through `config.py`; all bridge calls only through `bridge_client.py`; all `messages.db` access only through `privacy.py`.
+- No shell, no string-built commands (`subprocess` with argument tuples, `shell=False`); child processes get no secret environment (the regex worker runs with `env={}`).
+- **stdout is the MCP stdio channel**: never print to it. Log only through `app_logging.log_event` to stderr.
+- Do not change MCP tool names or signatures unless approved; `testdata/mcp_tool_schemas_baseline.json` is the reference.
+- No new dependencies without approval.
+
+## 7. Build and test commands
+
+Run from the repository root unless noted. Use a Go ≥ 1.26.11 toolchain first in `PATH` (installation path is machine-specific).
+
+```bash
+# Go bridge
+cd whatsapp-bridge
+export GOTOOLCHAIN=local GOFLAGS=-mod=readonly CGO_ENABLED=1
+go version                                   # must report go1.26.11 or newer
+gofmt -l .                                   # must print nothing
+go build -o whatsapp-client . && go version whatsapp-client
+go vet ./...
+go test -count=1 ./...
+go test -count=1 -run 'TestSendPolicyDecisions|TestNormalizeRecipient' -v ./...   # single tests
+go test -count=1 -race ./...
+go mod verify
+
+# Python MCP server
+cd whatsapp-mcp-server
+uv sync --locked
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -W default -m unittest discover -s tests -t .   # full suite, about 75 s
+.venv/bin/python -m unittest tests.test_send_policy                                       # one module
+.venv/bin/python -m unittest tests.test_send_policy.DeniedSendTests                       # one class
+.venv/bin/python -I -B -c "import pathlib; [compile(p.read_text(), str(p), 'exec') for p in [*pathlib.Path('.').glob('*.py'), *pathlib.Path('tests').glob('*.py')]]"
+uv lock --check && uv sync --locked --check && uv pip check
+```
+
+Security checks (tools installed separately; versions used so far: pip-audit 2.10.1 via `uvx`):
+
+```bash
+(cd whatsapp-bridge && govulncheck ./...)                       # with the same Go toolchain first in PATH
+(cd whatsapp-mcp-server && uv export --frozen --no-hashes --no-emit-project > /tmp/req.txt \
+  && uvx pip-audit==2.10.1 -r /tmp/req.txt --no-deps --disable-pip)
+osv-scanner scan source --lockfile whatsapp-mcp-server/uv.lock
+git diff --check
+git ls-files -mo --exclude-standard | xargs grep -nIE '\b[0-9a-f]{64}\b|Bearer [A-Za-z0-9._~+/-]{32,}|-----BEGIN'   # review hits; synthetic test fixtures exist
+```
+
+Mutation tests are not scripted in the repository. For security-relevant changes, apply targeted mutations by hand (e.g. remove the policy check, default to `all`), confirm that tests fail, restore the files and verify them byte-for-byte (`sha256sum`/`git diff --quiet`).
+
+## 8. Testing rules
+
+- Automated tests use **synthetic data only** (synthetic numbers/JIDs as in `tests/synthetic_db.py`, `send_policy_test.go`, random tokens from `secrets`/`crypto/rand`).
+- **No real WhatsApp connection, no real messages, no real session** in automated tests. Never point a test at `whatsapp-bridge/store/` or a production database; use `t.TempDir()` / `tempfile` (private permissions).
+- Tests must clean up processes they start (bridge harnesses, MCP subprocesses, regex workers, ffmpeg); leak checks exist and must keep passing.
+- Never weaken a security check, assertion or limit to make a test pass; fix the cause. Do not disable tests or add retries to production code.
+- Every new security feature needs negative tests (refusal, no side effect, no data in responses/logs) and, where feasible, a mutation check.
+- Report test results exactly as observed; never invent or round up results. Distinguish automated from manual tests.
+- Manual tests against WhatsApp (pairing, sending) require explicit approval for each run (see §10).
+
+## 9. Git conventions
+
+- Main branch: `master`. Push only to `origin`.
+- Conventional Commits (`feat`, `fix`, `test`, `build`, `docs`, `chore`, optional scope); mark incompatible changes with `!` and a `BREAKING CHANGE:` footer.
+- Small, reviewable commits; one topic per commit.
+- Never commit secrets, runtime data, local client configuration (`.opencode/`) or binaries.
+- Change `go.mod`, `go.sum`, `pyproject.toml`, `uv.lock` only for approved dependency work, with minimal diffs.
+- **Do not modify `whatsmeow-patched/`** without explicit approval.
+- No commit and no push without explicit approval in the current workflow.
+
+## 10. How agents work in this repository
+
+- Work in **one stage at a time**, strictly within the approved scope. Do not extend the roadmap on your own.
+- Read the actual code before changing it; do not assume implementation details.
+- Respect the architecture decisions in §3; if a change would contradict them, stop and ask.
+- No destructive operations (deleting data or sessions, force-push, history rewrites, killing processes you did not start) without approval.
+- **During development and testing:** never send a WhatsApp message, pair a device, start or stop a user's bridge, or change client permissions without a concrete approval for that action. Approval in one stage does not carry over to the next.
+- **Never retry a send** automatically, also not after `unknown`, a timeout or an error.
+- Never print tokens, session data, recipients, message contents or policy fingerprints; keep secrets out of command lines and shell history (read them from files, pass them via process substitution or environment).
+- On a security problem: stop, describe the finding with a severity, and wait.
+- After each stage, report (§11) and wait for the next approval.
+
+Development approvals are separate from production behaviour: in production, the bridge sends automatically to recipients in `WHATSAPP_SEND_ALLOWLIST` without asking anyone; that is intended and not an agent decision.
+
+## 11. Status report format
+
+Reports to the maintainer are written in **German**; times in **Europe/Zurich**.
+
+```text
+==================================================
+ETAPPE: <id> – <title>
+==================================================
+Startzeit: YYYY-MM-DD HH:MM:SS CET
+Endzeit:   YYYY-MM-DD HH:MM:SS CET
+Dauer:     <duration>
+
+STATUS: PASS | FAIL | BLOCKED
+```
+
+Then: performed work, changed files, test results (actual numbers), security review, open problems, known limitations, Git status (`HEAD`, remote, working tree), recommendation (GO/NO-GO), and finally `WARTE AUF FREIGABE`.
+
+## 12. Roadmap and open findings
+
+| Stage | Scope |
+|---|---|
+| 07 | Docker and Docker Compose; several isolated accounts |
+| 08 | MCP Streamable HTTP; MCP SDK and HTTP-stack security updates with full re-audit |
+| 09 | Extended security, rate limiting |
+| 10 | Nginx and deployment |
+| 11 | GitHub Actions, CI/CD |
+| 12 | Optional Keycloak integration |
+| 13 | Overall acceptance |
+| 14 | Optional native multi-account support |
+| optional | Server-side per-message approval (`WHATSAPP_SEND_APPROVAL=none\|required` as an independent dimension; bound to account, recipient and content hash; time-limited, single use; independent approval channel that the agent cannot use; same-UID Unix socket is not sufficient) |
+
+Binding requirements for stage 07:
+- Build bridge and MCP server images from the same Git commit.
+- Run as non-root.
+- Isolate accounts: separate sessions, databases, tokens, ports and media directories per account.
+- Separate the agent from the bridge (no shared user/filesystem access to token and session).
+- Persistent runtime volumes; regular container updates must not require re-pairing.
+- Distinguish REST liveness from WhatsApp readiness; `bridge_ready` only after a confirmed WhatsApp login.
+- Controlled container shutdown (`SIGTERM`, grace period ≥ the bridge's shutdown timeout).
+
+Open findings (not fixed):
+- Python advisories in `mcp`, `starlette`, `anyio`, `h11` (stage 08) and `certifi`, `idna`, `pygments`, `python-dotenv`; assessed as not reachable in local stdio/loopback use, not verified per advisory.
+- `golang.org/x/net` HTTP/2 advisories (P2), not used by the loopback HTTP/1.1 API.
+- The MCP server (SDK 1.6) does not exit on stdin EOF; clients terminate it.
+- Cause of the `library_log` WARN (`Client/Socket`, on disconnect) and a one-time ERROR (`Client`) after first pairing is unknown because library text is not logged; extending the event mapping is optional.
+- `bridge_ready` before login confirmation (stage 07).
+- README still names the 2026-06-09 whatsmeow snapshot in "Changes from the original"; the vendored code is the 2026-10-06 snapshot.
