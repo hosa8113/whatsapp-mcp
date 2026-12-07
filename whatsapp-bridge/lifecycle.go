@@ -83,30 +83,6 @@ func startSession(ctx context.Context, client qrSource, paired, terminal bool, o
 	return pairWithQRCode(ctx, client, out)
 }
 
-// waitConnected waits for the Connected event (signalled on connected) or
-// until the client reports a connection, bounded by timeout and ctx.
-// The connection itself keeps running in whatsmeow's own background context.
-func waitConnected(ctx context.Context, connected <-chan struct{}, isConnected func() bool, timeout time.Duration) error {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	poll := time.NewTicker(250 * time.Millisecond)
-	defer poll.Stop()
-	for {
-		if isConnected() {
-			return nil
-		}
-		select {
-		case <-connected:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			return context.DeadlineExceeded
-		case <-poll.C:
-		}
-	}
-}
-
 // sessionDisconnector is the only session operation used during shutdown.
 // It deliberately excludes Logout: a normal shutdown must keep the linked device.
 type sessionDisconnector interface {

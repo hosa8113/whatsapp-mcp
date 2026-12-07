@@ -791,9 +791,9 @@ func extractDirectPathFromURL(url string) string {
 // The listener is opened synchronously so bind errors are reported to the
 // caller. Request contexts derive from opsCtx, so cancelling it aborts all
 // running operations during shutdown.
-func startRESTServer(opsCtx context.Context, cfg Config, client *whatsmeow.Client, messageStore *MessageStore, media *MediaDirs) (*http.Server, error) {
+func startRESTServer(opsCtx context.Context, cfg Config, client *whatsmeow.Client, messageStore *MessageStore, media *MediaDirs, health *lifecycle) (*http.Server, error) {
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, client, messageStore, media, cfg.Send)
+	registerRESTRoutes(mux, client, messageStore, media, cfg.Send, health)
 	server := newRESTServer(cfg, mux)
 	server.BaseContext = func(net.Listener) context.Context { return opsCtx }
 
@@ -813,7 +813,7 @@ func startRESTServer(opsCtx context.Context, cfg Config, client *whatsmeow.Clien
 
 // registerRESTRoutes registers the bridge API handlers on mux. Authentication
 // is applied to the whole mux by newRESTServer, not per route.
-func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageStore *MessageStore, media *MediaDirs, send SendPolicy) {
+func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageStore *MessageStore, media *MediaDirs, send SendPolicy, health *lifecycle) {
 	// Sending: the send policy is applied before any media or WhatsApp access
 	mux.HandleFunc("/api/send", sendHandler(newSendDeps(send, client, media)))
 	mux.HandleFunc("/api/send/check", sendCheckHandler(send))
@@ -886,14 +886,28 @@ func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageSto
 	// Handler for the monitoring allowlist (see monitor.go)
 	mux.HandleFunc("/api/monitor", monitorHandler(messageStore))
 	mux.HandleFunc("/api/policy", policyHandler(messageStore, send))
+	// Lifecycle state only: no database, no WhatsApp call (see readiness.go)
+	mux.HandleFunc("/api/health", healthHandler(health))
 }
 
 func main() {
-	os.Exit(run())
+	os.Exit(run(os.Args[1:]))
 }
 
-// run returns the process exit code, so deferred cleanup always runs.
-func run() int {
+// run dispatches the optional subcommand and returns the process exit code.
+func run(args []string) int {
+	if len(args) > 0 {
+		if args[0] == "healthcheck" {
+			return runHealthcheck(args[1:], os.Getenv, os.Stderr)
+		}
+		fmt.Fprintln(os.Stderr, "Usage: whatsapp-client [healthcheck]")
+		return 2
+	}
+	return runBridge()
+}
+
+// runBridge returns the process exit code, so deferred cleanup always runs.
+func runBridge() int {
 	// Validate configuration before any session data is opened or a
 	// connection to WhatsApp is attempted.
 	cfg, err := loadConfig(os.Getenv)
@@ -966,16 +980,24 @@ func run() int {
 		return 1
 	}
 
-	// Initialize message store
-	messageStore, err := newMessageStoreAt(cfg.Dirs.Store, cfg.Policy)
+	// Initialize message store (store directory in the legacy layout)
+	messageStore, err := newMessageStoreAt(cfg.Dirs.Messages, cfg.Policy)
 	if err != nil {
 		appLog.Error("message_store_open_failed", "error", "database_error")
 		return 1
 	}
 	defer messageStore.Close()
+	layout := "shared"
+	if cfg.Dirs.SeparateMessages() {
+		layout = "separate"
+	}
+	appLog.Info("runtime_layout", "messages_dir", layout)
 
-	// Setup event handling for messages and history sync
-	connected := make(chan struct{}, 1)
+	// Readiness requires REST plus a login confirmed by WhatsApp; the local
+	// client flags are re-checked on every health request.
+	lc := newLifecycle(func() (bool, bool) { return client.IsConnected(), client.IsLoggedIn() })
+
+	// Setup event handling for messages, history sync and the lifecycle
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
@@ -988,53 +1010,95 @@ func run() int {
 
 		case *events.Connected:
 			appLog.Info("whatsapp_connected")
-			select {
-			case connected <- struct{}{}:
-			default:
-			}
+			lc.Connected(client.IsConnected())
 
 		case *events.Disconnected:
 			appLog.Warn("whatsapp_disconnected")
+			lc.Disconnected()
 
 		case *events.LoggedOut:
 			appLog.Warn("whatsapp_logged_out", "reason", v.Reason.String())
+			lc.LoggedOut()
+
+		case *events.StreamReplaced:
+			appLog.Warn("whatsapp_connection_lost", "reason", "stream_replaced")
+			lc.Disconnected()
+
+		case *events.TemporaryBan:
+			appLog.Warn("whatsapp_connection_lost", "reason", "temporary_ban")
+			lc.Disconnected()
+
+		case *events.ClientOutdated:
+			appLog.Warn("whatsapp_connection_lost", "reason", "client_outdated")
+			lc.Disconnected()
+
+		case *events.ConnectFailure:
+			appLog.Warn("whatsapp_connection_lost", "reason", "connect_failure")
+			lc.Disconnected()
+
+		case *events.CATRefreshError:
+			appLog.Warn("whatsapp_connection_lost", "reason", "cat_refresh_failed")
+			lc.Disconnected()
+
+		case *events.KeepAliveTimeout:
+			lc.KeepAliveTimeout()
+
+		case *events.KeepAliveRestored:
+			appLog.Info("whatsapp_keepalive_restored")
+			lc.KeepAliveRestored()
 		}
 	})
 
+	// A paired device starts headless; only pairing needs a terminal. Without
+	// one, no listener is opened and no connection to WhatsApp is attempted.
+	paired := client.Store.ID != nil
+	terminal := isInteractiveTerminal(os.Stdout)
+	appLog.Info("whatsapp_session_start", "paired", paired)
+	if !paired && !terminal {
+		appLog.Error("pairing_requires_terminal")
+		return 1
+	}
+
+	// The REST API (and GET /api/health) is available while WhatsApp
+	// connects; a port conflict stops the bridge before WhatsApp is contacted.
+	opsCtx, cancelOps := context.WithCancel(context.Background())
+	defer cancelOps()
+	server, err := startRESTServer(opsCtx, cfg, client, messageStore, media, lc)
+	if err != nil {
+		appLog.Error("rest_listen_failed")
+		return 1
+	}
+	lc.RESTListening()
+	abort := func() int {
+		lc.Stopping()
+		gracefulShutdown(server, cancelOps, client, shutdownTimeout)
+		return 1
+	}
+
 	// Connect to WhatsApp. The connection context of whatsmeow also controls
 	// the connection lifetime, so only the wait is bounded, not Connect itself.
-	// A paired device starts headless; only pairing needs a terminal.
-	paired := client.Store.ID != nil
-	appLog.Info("whatsapp_session_start", "paired", paired)
-	if err := startSession(signalCtx, client, paired, isInteractiveTerminal(os.Stdout), os.Stdout); err != nil {
+	if !paired {
+		lc.Pairing()
+	}
+	if err := startSession(signalCtx, client, paired, terminal, os.Stdout); err != nil {
 		if errors.Is(err, errPairingTerminal) {
 			appLog.Error("pairing_requires_terminal")
 		} else {
 			appLog.Error("whatsapp_start_failed", "paired", paired, "error", errorCategory(err))
-			client.Disconnect()
 		}
-		return 1
+		return abort()
 	}
+	lc.PairingFinished()
 
-	if err := waitConnected(signalCtx, connected, client.IsConnected, connectTimeout); err != nil {
+	// bridge_ready is logged by the lifecycle once the login is confirmed.
+	if err := lc.WaitConnected(signalCtx, connectTimeout); err != nil {
 		appLog.Error("whatsapp_connect_failed", "error", errorCategory(err))
-		client.Disconnect()
-		return 1
+		return abort()
 	}
-
-	// Start REST API server
-	opsCtx, cancelOps := context.WithCancel(context.Background())
-	defer cancelOps()
-	server, err := startRESTServer(opsCtx, cfg, client, messageStore, media)
-	if err != nil {
-		appLog.Error("rest_listen_failed")
-		client.Disconnect()
-		return 1
-	}
-	appLog.Info("bridge_ready")
 
 	// Wait for termination signal
 	<-signalCtx.Done()
+	lc.Stopping()
 	appLog.Info("shutdown_started")
 	result := gracefulShutdown(server, cancelOps, client, shutdownTimeout)
 	removed := media.cleanupPartials()

@@ -28,6 +28,7 @@ const (
 	connectTimeout        = 60 * time.Second // initial WhatsApp connection
 	pairingTimeout        = 3 * time.Minute  // waiting for the QR code scan
 	shutdownTimeout       = 15 * time.Second // graceful HTTP shutdown before cancelling operations
+	healthcheckTimeout    = 3 * time.Second  // whole `healthcheck` subcommand request
 )
 
 // dbContext bounds a single SQLite statement.
@@ -83,6 +84,8 @@ func errorCategory(err error) string {
 		return "canceled"
 	case errors.Is(err, whatsmeow.ErrNotConnected), errors.Is(err, whatsmeow.ErrNotLoggedIn):
 		return "not_connected"
+	case errors.Is(err, errWhatsAppLoggedOut):
+		return "logged_out"
 	case errors.Is(err, errMediaTooLarge):
 		return "too_large"
 	default:

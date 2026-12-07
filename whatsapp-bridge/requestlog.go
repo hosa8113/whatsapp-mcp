@@ -23,6 +23,7 @@ var routeNames = map[string]string{
 	"/api/download":   "download",
 	"/api/monitor":    "monitor",
 	"/api/policy":     "policy",
+	"/api/health":     "health",
 }
 
 var loggedMethods = map[string]bool{

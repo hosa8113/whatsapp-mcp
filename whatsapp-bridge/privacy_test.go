@@ -268,7 +268,7 @@ func newTestMediaDirs(t *testing.T) *MediaDirs {
 func newAPI(t *testing.T, s *MessageStore) *apiClient {
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t), SendPolicy{})
+	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t), SendPolicy{}, nil)
 	return &apiClient{t: t, handler: requireBearerToken(token, mux), token: token}
 }
 

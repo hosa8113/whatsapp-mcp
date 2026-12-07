@@ -348,7 +348,7 @@ func TestNoConfidentialDataInLogsOnAnyLevel(t *testing.T) {
 			token := newTestToken(t)
 			media := newTestMediaDirs(t)
 			mux := http.NewServeMux()
-			registerRESTRoutes(mux, nil, s, media, SendPolicy{Mode: SendModeAll})
+			registerRESTRoutes(mux, nil, s, media, SendPolicy{Mode: SendModeAll}, newLifecycle(nil))
 			h := newRESTServer(Config{Token: token, Limits: Limits{MaxRequestBytes: 4096}}, mux).Handler
 			calls := []struct {
 				method, target, body string
@@ -360,6 +360,8 @@ func TestNoConfidentialDataInLogsOnAnyLevel(t *testing.T) {
 				{"POST", "/api/monitor", `{"jid":"` + chat + `","label":"` + markerLabel + `"}`, true},
 				{"DELETE", "/api/monitor?jid=" + chat, "", true},
 				{"GET", "/api/policy", "", true},
+				{"GET", "/api/health?q=" + markerContent, "", true},
+				{"GET", "/api/health", "", false},
 				{"POST", "/api/send", `{"message":"` + markerContent + `"}`, false},
 				{"GET", "/api/" + markerName + "?token=" + token, "", false},
 			}
@@ -607,7 +609,7 @@ func TestHandlersUseRequestDeadlines(t *testing.T) {
 func TestSendHandlerUsesRequestContextAndReportsOutcome(t *testing.T) {
 	s := newTestStore(t, map[string]string{})
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t), SendPolicy{Mode: SendModeAll})
+	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t), SendPolicy{Mode: SendModeAll}, nil)
 	token := newTestToken(t)
 	h := newRESTServer(Config{Token: token}, mux).Handler
 	req := httptest.NewRequest(http.MethodPost, "/api/send", strings.NewReader(`{"recipient":"10000000009","message":"x"}`))
@@ -688,7 +690,7 @@ func TestMediaConcurrencyLimit(t *testing.T) {
 	}
 	s := newTestStore(t, map[string]string{envChatSyncMode: "all"})
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, media, SendPolicy{Mode: SendModeAll})
+	registerRESTRoutes(mux, nil, s, media, SendPolicy{Mode: SendModeAll}, nil)
 	token := newTestToken(t)
 	h := newRESTServer(Config{Token: token}, mux).Handler
 	for _, c := range []struct{ path, body string }{
@@ -807,23 +809,6 @@ func TestConnectErrorOfPairedBridgeIsReported(t *testing.T) {
 	q := &fakeQR{connectErr: whatsmeow.ErrNotConnected}
 	if err := startSession(context.Background(), q, true, false, &bytes.Buffer{}); !errors.Is(err, whatsmeow.ErrNotConnected) {
 		t.Fatalf("got %v", err)
-	}
-}
-
-func TestWaitConnected(t *testing.T) {
-	ch := make(chan struct{}, 1)
-	ch <- struct{}{}
-	if err := waitConnected(context.Background(), ch, func() bool { return false }, time.Second); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	if err := waitConnected(context.Background(), make(chan struct{}), func() bool { return false }, 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
-		t.Fatalf("deadline: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := waitConnected(ctx, make(chan struct{}), func() bool { return false }, time.Minute); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancel: %v", err)
 	}
 }
 

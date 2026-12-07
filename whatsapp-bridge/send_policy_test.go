@@ -510,7 +510,7 @@ func TestRealRoutesDenyBeforeMediaAccess(t *testing.T) {
 	}
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, nil, media, SendPolicy{})
+	registerRESTRoutes(mux, nil, nil, media, SendPolicy{}, nil)
 	h := newRESTServer(Config{Token: token}, mux).Handler
 	// Even with exhausted media slots the answer is 403, not 503: the policy runs first.
 	rec := doSend(h, token, "/api/send", `{"recipient":"`+sendPhone+`","media_path":"ok.jpg"}`)
@@ -524,7 +524,7 @@ func TestPolicyEndpointReportsSendPolicyVersion2(t *testing.T) {
 	send := mustSendPolicy(t, map[string]string{envSendMode: "allowlist", envSendAllowlist: sendPhone + "," + sendGroup})
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t), send)
+	registerRESTRoutes(mux, nil, s, newTestMediaDirs(t), send, nil)
 	h := newRESTServer(Config{Token: token}, mux).Handler
 	req := httptest.NewRequest(http.MethodGet, "/api/policy", nil)
 	req.Header.Set("Authorization", "Bearer "+token)

@@ -146,7 +146,7 @@ func TestAuthIgnoresTokenInBodyAndDoesNotReadIt(t *testing.T) {
 func TestAllRESTEndpointsRequireAuth(t *testing.T) {
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, nil, nil, SendPolicy{})
+	registerRESTRoutes(mux, nil, nil, nil, SendPolicy{}, nil)
 	handler := requireBearerToken(token, mux)
 
 	endpoints := []struct{ method, path string }{
@@ -157,6 +157,7 @@ func TestAllRESTEndpointsRequireAuth(t *testing.T) {
 		{http.MethodPost, "/api/monitor"},
 		{http.MethodDelete, "/api/monitor?jid=123"},
 		{http.MethodGet, "/api/policy"},
+		{http.MethodGet, "/api/health"},
 	}
 	headers := map[string]string{
 		"no header":   "",
@@ -181,7 +182,7 @@ func TestAllRESTEndpointsRequireAuth(t *testing.T) {
 func TestNoUnprotectedAlternativeRoutes(t *testing.T) {
 	token := newTestToken(t)
 	mux := http.NewServeMux()
-	registerRESTRoutes(mux, nil, nil, nil, SendPolicy{})
+	registerRESTRoutes(mux, nil, nil, nil, SendPolicy{}, nil)
 	handler := requireBearerToken(token, mux)
 
 	paths := []string{"/", "/api", "/api/", "/api/send/", "/API/SEND", "/debug/pprof/", "/health", "/api/qr"}

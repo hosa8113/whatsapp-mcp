@@ -12,6 +12,7 @@ import (
 
 const (
 	envStoreDir           = "WHATSAPP_STORE_DIR"
+	envMessagesDir        = "WHATSAPP_MESSAGES_DIR"
 	envMediaDownloadDir   = "WHATSAPP_MEDIA_DOWNLOAD_DIR"
 	envMediaUploadDir     = "WHATSAPP_MEDIA_UPLOAD_DIR"
 	envMaxRequestBytes    = "WHATSAPP_BRIDGE_MAX_REQUEST_BYTES"
@@ -41,11 +42,22 @@ const (
 var sqliteSidecarSuffixes = []string{"-wal", "-shm", "-journal"}
 
 // RuntimeDirs are the absolute, non-overlapping runtime directories.
+//
+// Without WHATSAPP_MESSAGES_DIR, Messages equals Store (legacy layout: both
+// databases in one directory). With it, Messages is a separate directory
+// that can be mounted read-only into the MCP server without exposing the
+// session keys in Store.
 type RuntimeDirs struct {
-	Store         string // session (whatsapp.db) and message database (messages.db)
+	Store         string // session (whatsapp.db); also messages.db in the legacy layout
+	Messages      string // message database (messages.db)
 	MediaDownload string // media downloaded from WhatsApp
 	MediaUpload   string // the only directory files may be sent from
+
+	separateMessages bool // WHATSAPP_MESSAGES_DIR is set
 }
+
+// SeparateMessages reports whether messages.db lives outside the store directory.
+func (d RuntimeDirs) SeparateMessages() bool { return d.separateMessages }
 
 // Limits bounds request and media sizes in bytes.
 type Limits struct {
@@ -66,6 +78,7 @@ func loadRuntimeDirs(getenv func(string) string) (RuntimeDirs, error) {
 		dst      *string
 	}{
 		{envStoreDir, defaultStoreDir, &d.Store},
+		{envMessagesDir, "", &d.Messages},
 		{envMediaDownloadDir, defaultMediaDownload, &d.MediaDownload},
 		{envMediaUploadDir, defaultMediaUpload, &d.MediaUpload},
 	}
@@ -74,11 +87,14 @@ func loadRuntimeDirs(getenv func(string) string) (RuntimeDirs, error) {
 		if raw == "" {
 			raw = t.def
 		}
+		if raw == "" {
+			continue // WHATSAPP_MESSAGES_DIR unset: legacy layout
+		}
 		if strings.IndexFunc(raw, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 			return RuntimeDirs{}, fmt.Errorf("%s contains control characters", t.env)
 		}
-		// The store path is embedded in SQLite file: URIs.
-		if t.env == envStoreDir && strings.ContainsAny(raw, "?#") {
+		// The database directories are embedded in SQLite file: URIs.
+		if (t.env == envStoreDir || t.env == envMessagesDir) && strings.ContainsAny(raw, "?#") {
 			return RuntimeDirs{}, fmt.Errorf("%s must not contain '?' or '#'", t.env)
 		}
 		abs, err := filepath.Abs(raw)
@@ -90,6 +106,11 @@ func loadRuntimeDirs(getenv func(string) string) (RuntimeDirs, error) {
 		}
 		*t.dst = abs
 	}
+	if d.Messages == "" {
+		d.Messages = d.Store
+	} else {
+		d.separateMessages = true
+	}
 	if err := checkNoOverlap(d); err != nil {
 		return RuntimeDirs{}, err
 	}
@@ -97,15 +118,20 @@ func loadRuntimeDirs(getenv func(string) string) (RuntimeDirs, error) {
 }
 
 func (d RuntimeDirs) named() []struct{ env, path string } {
-	return []struct{ env, path string }{
-		{envStoreDir, d.Store},
-		{envMediaDownloadDir, d.MediaDownload},
-		{envMediaUploadDir, d.MediaUpload},
+	named := []struct{ env, path string }{{envStoreDir, d.Store}}
+	if d.separateMessages {
+		named = append(named, struct{ env, path string }{envMessagesDir, d.Messages})
 	}
+	return append(named,
+		struct{ env, path string }{envMediaDownloadDir, d.MediaDownload},
+		struct{ env, path string }{envMediaUploadDir, d.MediaUpload},
+	)
 }
 
 // checkNoOverlap rejects equal or nested runtime directories, e.g. an upload
-// directory inside the store directory would allow sending the session.
+// directory inside the store directory would allow sending the session, and
+// a messages directory containing the store directory would expose the
+// session to everything that may read the message database.
 func checkNoOverlap(d RuntimeDirs) error {
 	dirs := d.named()
 	for i := range dirs {
@@ -157,14 +183,23 @@ func loadLimits(getenv func(string) string) (Limits, error) {
 // the kernel on every access (os.Root, openat-based).
 type preparedDirs struct {
 	Store, MediaDownload, MediaUpload *os.Root
+	Messages                          *os.Root // nil in the legacy layout (Store is used)
 }
 
 func (p *preparedDirs) Close() {
-	for _, r := range []*os.Root{p.Store, p.MediaDownload, p.MediaUpload} {
+	for _, r := range []*os.Root{p.Store, p.Messages, p.MediaDownload, p.MediaUpload} {
 		if r != nil {
 			r.Close()
 		}
 	}
+}
+
+// messagesRoot is the directory handle that contains messages.db.
+func (p *preparedDirs) messagesRoot() *os.Root {
+	if p.Messages != nil {
+		return p.Messages
+	}
+	return p.Store
 }
 
 // prepareRuntimeDirs creates the runtime directories with 0700, verifies
@@ -184,11 +219,11 @@ func prepareRuntimeDirs(d RuntimeDirs) (*preparedDirs, []string, error) {
 	}
 
 	// Re-check overlap on the real paths (symlinked parent directories).
-	real := RuntimeDirs{}
+	real := RuntimeDirs{separateMessages: d.separateMessages}
 	for _, p := range []struct {
 		src string
 		dst *string
-	}{{d.Store, &real.Store}, {d.MediaDownload, &real.MediaDownload}, {d.MediaUpload, &real.MediaUpload}} {
+	}{{d.Store, &real.Store}, {d.Messages, &real.Messages}, {d.MediaDownload, &real.MediaDownload}, {d.MediaUpload, &real.MediaUpload}} {
 		r, err := filepath.EvalSymlinks(p.src)
 		if err != nil {
 			return nil, warnings, fmt.Errorf("cannot resolve runtime directory: %s", osErrorKind(err))
@@ -203,7 +238,9 @@ func prepareRuntimeDirs(d RuntimeDirs) (*preparedDirs, []string, error) {
 	var err error
 	if p.Store, err = os.OpenRoot(d.Store); err == nil {
 		if p.MediaDownload, err = os.OpenRoot(d.MediaDownload); err == nil {
-			p.MediaUpload, err = os.OpenRoot(d.MediaUpload)
+			if p.MediaUpload, err = os.OpenRoot(d.MediaUpload); err == nil && d.separateMessages {
+				p.Messages, err = os.OpenRoot(d.Messages)
+			}
 		}
 	}
 	if err != nil {
@@ -211,9 +248,33 @@ func prepareRuntimeDirs(d RuntimeDirs) (*preparedDirs, []string, error) {
 		return nil, warnings, fmt.Errorf("cannot open runtime directory: %s", osErrorKind(err))
 	}
 
-	for _, db := range []string{sessionDBName, messagesDBName} {
-		for _, name := range append([]string{db}, sidecars(db)...) {
-			w, err := ensurePrivateFile(p.Store, name, name == db)
+	// Existing databases are never moved, copied or replaced. In the
+	// separate layout, a message database left in the store directory or a
+	// session in the messages directory stops the bridge before any file is
+	// created.
+	if d.separateMessages {
+		for _, misplaced := range []struct {
+			root     *os.Root
+			db, what string
+		}{
+			{p.Store, messagesDBName, fmt.Sprintf("%s found in %s while %s is set; existing data is never moved automatically (move it manually or unset %s)", messagesDBName, envStoreDir, envMessagesDir, envMessagesDir)},
+			{p.Messages, sessionDBName, fmt.Sprintf("%s found in %s; the session must never be stored in the messages directory", sessionDBName, envMessagesDir)},
+		} {
+			for _, name := range append([]string{misplaced.db}, sidecars(misplaced.db)...) {
+				if _, err := misplaced.root.Lstat(name); err == nil || !errors.Is(err, fs.ErrNotExist) {
+					p.Close()
+					return nil, warnings, errors.New(misplaced.what)
+				}
+			}
+		}
+	}
+
+	for _, db := range []struct {
+		root *os.Root
+		name string
+	}{{p.Store, sessionDBName}, {p.messagesRoot(), messagesDBName}} {
+		for _, name := range append([]string{db.name}, sidecars(db.name)...) {
+			w, err := ensurePrivateFile(db.root, name, name == db.name)
 			if err != nil {
 				p.Close()
 				return nil, warnings, err
