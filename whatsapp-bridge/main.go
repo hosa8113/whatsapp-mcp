@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -810,10 +811,32 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
-// Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+// Start a REST API server to expose the WhatsApp client functionality.
+// The listener is opened synchronously so bind errors are reported to the caller.
+func startRESTServer(cfg Config, client *whatsmeow.Client, messageStore *MessageStore) error {
+	mux := http.NewServeMux()
+	registerRESTRoutes(mux, client, messageStore)
+	server := newRESTServer(cfg, mux)
+
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %v", server.Addr, err)
+	}
+	fmt.Printf("Starting REST API server on %s (bearer token required)...\n", server.Addr)
+
+	go func() {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "REST API server error: %v\n", err)
+		}
+	}()
+	return nil
+}
+
+// registerRESTRoutes registers the bridge API handlers on mux. Authentication
+// is applied to the whole mux by newRESTServer, not per route.
+func registerRESTRoutes(mux *http.ServeMux, client *whatsmeow.Client, messageStore *MessageStore) {
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -859,7 +882,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -915,7 +938,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	// DELETE /api/monitor?jid=...  -> remove a JID
 	// When the allowlist is empty, ALL chats are stored (original behavior).
 	// When non-empty, only messages from allowlisted JIDs are stored.
-	http.HandleFunc("/api/monitor", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/monitor", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch r.Method {
@@ -976,23 +999,23 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
 	})
-
-	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
-	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
-
-	// Run server in a goroutine so it doesn't block
-	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
-			fmt.Printf("REST API server error: %v\n", err)
-		}
-	}()
 }
 
 func main() {
+	// Validate configuration before any session data is opened or a
+	// connection to WhatsApp is attempted.
+	cfg, err := loadConfig(os.Getenv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Configuration error: %v\n", err)
+		os.Exit(2)
+	}
+
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
+	if !cfg.IsLoopback() {
+		logger.Warnf("REST API will listen on non-loopback address %s", cfg.Addr())
+	}
 
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
@@ -1109,7 +1132,11 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	if err := startRESTServer(cfg, client, messageStore); err != nil {
+		logger.Errorf("%v", err)
+		client.Disconnect()
+		os.Exit(1)
+	}
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)

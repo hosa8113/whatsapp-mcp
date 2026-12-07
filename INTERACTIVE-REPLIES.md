@@ -36,7 +36,7 @@ Si algún día se actualiza whatsmeow y el PR ya está mergeado, se puede quitar
 **`context_id` es obligatorio** cuando mandas `reply_id`: es el stanza id del mensaje interactivo original. Sin él, WhatsApp responde 479. Se obtiene decodificando el `wamid.` del mensaje saliente y tomando la corrida hexadecimal final.
 
 ```bash
-curl -X POST http://localhost:8080/api/send -H 'Content-Type: application/json' -d '{
+curl -X POST http://127.0.0.1:8080/api/send -H "Authorization: Bearer $WHATSAPP_BRIDGE_TOKEN" -H 'Content-Type: application/json' -d '{
   "recipient": "15553668671",
   "message": "💳 Recargar mi servicio\nRecarga tu paquete de datos en línea",
   "reply_id": "intent_recargar",

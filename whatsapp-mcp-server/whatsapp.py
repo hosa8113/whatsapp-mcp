@@ -6,9 +6,10 @@ import os.path
 import requests
 import json
 import audio
+import bridge_client
+from config import resolve_messages_db_path
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+MESSAGES_DB_PATH = resolve_messages_db_path()
 
 @dataclass
 class Message:
@@ -628,7 +629,6 @@ def send_message(recipient: str, message: str, reply_id: str = None, reply_type:
         if not recipient:
             return False, "Recipient must be provided"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
             "recipient": recipient,
             "message": message,
@@ -643,7 +643,7 @@ def send_message(recipient: str, message: str, reply_id: str = None, reply_type:
             if context_id:
                 payload["context_id"] = context_id
         
-        response = requests.post(url, json=payload)
+        response = bridge_client.post("/api/send", json=payload)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -671,13 +671,12 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
             "recipient": recipient,
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = bridge_client.post("/api/send", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -711,13 +710,12 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
         
-        url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
             "recipient": recipient,
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = bridge_client.post("/api/send", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -744,13 +742,12 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
         The local file path if download was successful, None otherwise
     """
     try:
-        url = f"{WHATSAPP_API_BASE_URL}/download"
         payload = {
             "message_id": message_id,
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload)
+        response = bridge_client.post("/api/download", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
         
         if response.status_code == 200:
             result = response.json()
@@ -778,7 +775,7 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
 def monitor_chat(jid: str, label: Optional[str] = None) -> Tuple[bool, str]:
     """Add a chat JID (person, group, or channel) to the bridge's monitoring allowlist."""
     try:
-        response = requests.post(f"{WHATSAPP_API_BASE_URL}/monitor", json={"jid": jid, "label": label or ""})
+        response = bridge_client.post("/api/monitor", json={"jid": jid, "label": label or ""})
         result = response.json()
         return result.get("success", False), result.get("message", "Unknown response")
     except requests.RequestException as e:
@@ -789,7 +786,7 @@ def monitor_chat(jid: str, label: Optional[str] = None) -> Tuple[bool, str]:
 def unmonitor_chat(jid: str) -> Tuple[bool, str]:
     """Remove a chat JID from the bridge's monitoring allowlist."""
     try:
-        response = requests.delete(f"{WHATSAPP_API_BASE_URL}/monitor", params={"jid": jid})
+        response = bridge_client.delete("/api/monitor", params={"jid": jid})
         result = response.json()
         return result.get("success", False), result.get("message", "Unknown response")
     except requests.RequestException as e:
@@ -800,7 +797,7 @@ def unmonitor_chat(jid: str) -> Tuple[bool, str]:
 def list_monitored_chats() -> dict:
     """List the bridge's monitoring allowlist."""
     try:
-        response = requests.get(f"{WHATSAPP_API_BASE_URL}/monitor")
+        response = bridge_client.get("/api/monitor")
         return response.json()
     except requests.RequestException as e:
         return {"success": False, "message": f"Request error: {str(e)}. Is the WhatsApp bridge running?"}

@@ -1,5 +1,8 @@
+import sys
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
+import bridge_client
+from config import ConfigError
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
     list_messages as whatsapp_list_messages,
@@ -323,5 +326,12 @@ def wait_for_message(
     )
 
 if __name__ == "__main__":
+    # Fail fast on invalid configuration; stdout is reserved for the stdio protocol
+    try:
+        bridge_client.get_settings()
+    except ConfigError as e:
+        print(f"Configuration error: {e}", file=sys.stderr)
+        sys.exit(2)
+
     # Initialize and run the server
     mcp.run(transport='stdio')

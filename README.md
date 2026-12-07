@@ -54,11 +54,12 @@ This fork will receive improvements over time. Planned and candidate items are t
 
 2. **Run the WhatsApp bridge**
 
-   Navigate to the whatsapp-bridge directory and run the Go application:
+   The bridge refuses to start without an API token (see [Configuration](#configuration)). Generate one, then navigate to the whatsapp-bridge directory and run the Go application:
 
    ```bash
+   export WHATSAPP_BRIDGE_TOKEN="$(openssl rand -hex 32)"
    cd whatsapp-bridge
-   go run main.go
+   go run .
    ```
 
    The first time you run it, you will be prompted to scan a QR code. Scan the QR code with your WhatsApp mobile app to authenticate.
@@ -79,11 +80,16 @@ This fork will receive improvements over time. Planned and candidate items are t
            "{{PATH_TO_SRC}}/whatsapp-mcp/whatsapp-mcp-server", // cd into the repo, run `pwd` and enter the output here + "/whatsapp-mcp-server"
            "run",
            "main.py"
-         ]
+         ],
+         "env": {
+           "WHATSAPP_BRIDGE_TOKEN": "{{SAME_TOKEN_AS_THE_BRIDGE}}"
+         }
        }
      }
    }
    ```
+
+   The config file now contains a secret: keep it private and out of version control.
 
    For **Claude**, save this as `claude_desktop_config.json` in your Claude Desktop configuration directory at:
 
@@ -103,6 +109,20 @@ This fork will receive improvements over time. Planned and candidate items are t
 
    Or restart Cursor.
 
+### Configuration
+
+Both components are configured through environment variables. [`.env.example`](.env.example) documents all of them; it is a template only and is **not** loaded automatically.
+
+| Variable | Used by | Required | Default | Meaning |
+|---|---|---|---|---|
+| `WHATSAPP_BRIDGE_TOKEN` | bridge + MCP server | yes | – | Bearer token for the bridge REST API. Min. 32 characters (`A-Z a-z 0-9 - . _ ~ + /`). Placeholder values are rejected. |
+| `WHATSAPP_BRIDGE_HOST` | bridge | no | `127.0.0.1` | Bind address of the REST API. A non-loopback address must be set explicitly. |
+| `WHATSAPP_BRIDGE_PORT` | bridge | no | `8080` | Port of the REST API (1–65535). |
+| `WHATSAPP_BRIDGE_URL` | MCP server | no | `http://127.0.0.1:8080` | Bridge base URL without path, query, fragment or credentials. Plain `http` only for loopback hosts. |
+| `WHATSAPP_MESSAGES_DB` | MCP server | no | `whatsapp-bridge/store/messages.db` | Message database; relative paths are resolved against the repository root. |
+
+Generate a token with `openssl rand -hex 32` and use the same value for the bridge and the MCP server. Every REST request must carry it as `Authorization: Bearer <token>`; tokens in URLs, query parameters or request bodies are not accepted. The bridge validates its configuration before it opens the session database and exits with code 2 on errors.
+
 ### Windows Compatibility
 
 If you're running this project on Windows, be aware that `go-sqlite3` requires **CGO to be enabled** in order to compile and work properly. By default, **CGO is disabled on Windows**, so you need to explicitly enable it and have a C compiler installed.
@@ -118,7 +138,7 @@ If you're running this project on Windows, be aware that `go-sqlite3` requires *
    ```bash
    cd whatsapp-bridge
    go env -w CGO_ENABLED=1
-   go run main.go
+   go run .
    ```
 
 Without this setup, you'll likely run into errors like:
@@ -173,15 +193,17 @@ JIDs can be a bare phone number (normalized to `@s.whatsapp.net`), a group (`...
 The allowlist is configurable through the MCP tools above, or directly via the bridge REST API so your test suite doesn't need to go through an LLM:
 
 ```bash
+AUTH="Authorization: Bearer $WHATSAPP_BRIDGE_TOKEN"
+
 # Add a number and a channel to the allowlist
-curl -X POST localhost:8080/api/monitor -d '{"jid": "5215512345678", "label": "staging bot"}'
-curl -X POST localhost:8080/api/monitor -d '{"jid": "120363123456789@newsletter", "label": "status channel"}'
+curl -H "$AUTH" -X POST 127.0.0.1:8080/api/monitor -d '{"jid": "5215512345678", "label": "staging bot"}'
+curl -H "$AUTH" -X POST 127.0.0.1:8080/api/monitor -d '{"jid": "120363123456789@newsletter", "label": "status channel"}'
 
 # Inspect the allowlist
-curl localhost:8080/api/monitor
+curl -H "$AUTH" 127.0.0.1:8080/api/monitor
 
 # Remove an entry (empty allowlist = store all chats again)
-curl -X DELETE 'localhost:8080/api/monitor?jid=5215512345678'
+curl -H "$AUTH" -X DELETE '127.0.0.1:8080/api/monitor?jid=5215512345678'
 ```
 
 A typical E2E assertion combines `send_message` with `wait_for_message`:
