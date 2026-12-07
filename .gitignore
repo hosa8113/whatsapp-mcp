@@ -4,3 +4,94 @@ whatsapp.log
 whatsapp-bridge/whatsapp-client
 .claude/
 .serena/
+
+# WhatsApp bridge runtime data: session (whatsapp.db), message store
+# (messages.db) and downloaded media (store/<chat_jid>/). Paths are relative
+# to the bridge's working directory, so cover both start locations.
+# Anchored on purpose: whatsmeow-patched/store/ is library source code.
+/whatsapp-bridge/store/
+/store/
+
+# SQLite databases incl. WAL, SHM and rollback journal
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# Environment files and local secrets (examples stay versioned)
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.secret
+/secrets/
+.bridge-token
+
+# Private keys and certificates
+*.pem
+*.key
+*.crt
+*.cer
+*.csr
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ecdsa
+id_ed25519
+
+# Logs
+*.log
+/logs/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Go build artifacts
+/whatsapp-bridge/whatsapp-bridge
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+/bin/
+/dist/
+
+# Test and coverage artifacts
+*.out
+*.coverprofile
+coverage.txt
+coverage.xml
+.coverage
+.coverage.*
+htmlcov/
+/test-results/
+
+# Local IDE / editor / OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Leftover backup and patch files
+*.bak
+*.rej
