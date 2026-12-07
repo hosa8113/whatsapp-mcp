@@ -43,16 +43,52 @@ def hard_time_limit(seconds):
         signal.signal(signal.SIGALRM, old)
 
 
+def is_worker_cmdline(raw: bytes) -> bool:
+    """True only for the exact argv of a regex worker. A substring match would
+    also count unrelated processes (e.g. a shell whose command line mentions
+    the marker) and make the leak checks fail spuriously."""
+    argv = raw.split(b"\0")
+    return (
+        len(argv) >= 5
+        and argv[1:4] == [b"-I", b"-S", b"-c"]
+        and argv[4].startswith(b"# whatsapp-mcp-regex-worker\n")
+    )
+
+
 def worker_pids():
     pids = []
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():
             try:
-                if b"whatsapp-mcp-regex-worker" in (entry / "cmdline").read_bytes():
+                if is_worker_cmdline((entry / "cmdline").read_bytes()):
                     pids.append(int(entry.name))
             except OSError:
                 pass
     return pids
+
+
+class WorkerDetectionTests(unittest.TestCase):
+    """Regression: the leak check must not count unrelated processes."""
+
+    def test_process_mentioning_marker_is_not_a_worker(self):
+        import subprocess
+        import sys
+        decoy = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", "# whatsapp-mcp-regex-worker"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(0.2)
+            self.assertNotIn(decoy.pid, worker_pids())
+        finally:
+            decoy.kill()
+            decoy.wait()
+
+    def test_real_worker_is_detected(self):
+        with GuardedPattern("a") as g:
+            g.search("a")
+            self.assertIn(g._proc.pid, worker_pids())
+        self.assertEqual(worker_pids(), [])
 
 
 class GuardedPatternTests(unittest.TestCase):
