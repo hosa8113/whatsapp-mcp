@@ -392,6 +392,17 @@ Once the bridge has handed a message to WhatsApp, a timeout or cancellation does
 
 `content_pattern` (≤ 200 characters) is evaluated case-insensitively in a separate Python worker process (isolated mode, empty environment, no token) with a limit of 1 s per message; the length limit alone does not prevent catastrophic backtracking (`(a+)+$` takes seconds on 27 characters and hours on 40). If the limit is exceeded, the worker is killed and the call returns an error.
 
+Before it accepts any input, the worker limits itself (not via `preexec_fn`, which is unsafe in a multi-threaded parent):
+
+| Protection | Value | Effect |
+|---|---|---|
+| `RLIMIT_CPU` | 130 s CPU time (hard limit 135 s) | ends a runaway worker even if nobody kills it |
+| `RLIMIT_AS` | 256 MiB address space | memory errors end the worker (an idle worker needs about 30 MiB) |
+| `PR_SET_PDEATHSIG` (Linux) | `SIGKILL` | the worker is killed when the MCP server dies, including `SIGKILL` of the server |
+| parent check | — | if the server died before the signal was registered, the worker exits immediately |
+
+These are resource limits, not a sandbox: the worker still runs with the user's file system and network permissions. On **Linux** all four apply, and a worker that cannot set them refuses to start. On **macOS** the resource limits are applied where the platform supports them, but there is no parent-death signal: a worker orphaned by a crashed server ends at the latest after its CPU limit, or when it reads end-of-file once it is idle. **Windows** supports none of these limits.
+
 ### Media concurrency
 
 At most `WHATSAPP_MEDIA_MAX_CONCURRENT` (default 2) media uploads or downloads run in parallel; additional requests receive `503` immediately (no queueing). This bounds the bridge's memory for media to about 2 × 64 MiB. The MCP server runs tools one at a time, so at most one ffmpeg process exists. Not yet limited: the number of parallel text sends and REST connections in general (rate limiting is planned for stage 09).

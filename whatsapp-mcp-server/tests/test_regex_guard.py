@@ -3,6 +3,7 @@ import os
 import re
 import secrets
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -140,6 +141,118 @@ class GuardedPatternTests(unittest.TestCase):
             g.search("a")
             environ = Path(f"/proc/{g._proc.pid}/environ").read_bytes()
         self.assertEqual(environ, b"", "the worker must not inherit the token or other variables")
+
+
+SERVER_DIR = Path(__file__).resolve().parent.parent
+
+# Runs in a separate process: starts a worker on a catastrophic search, prints
+# the worker PID and then either blocks (to be SIGKILLed) or exits abruptly
+# without calling close().
+PARENT_SCRIPT = r"""
+import os, sys, threading
+sys.path.insert(0, sys.argv[1])
+import regex_guard
+g = regex_guard.GuardedPattern(r"(a+)+$", timeout=600)
+g.search("a")
+print(g._proc.pid, flush=True)
+if sys.argv[2] == "exit":
+    sys.stdin.readline()  # wait until the test has seen the worker
+    os._exit(0)
+g.search("a" * 40 + "!")
+"""
+
+
+def wait_gone(pid, seconds=5.0):
+    """True once pid no longer exists (or is only an unreaped zombie)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return True
+        if state == "Z":
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "resource limits and parent-death signal are Linux-specific")
+class WorkerLimitTests(unittest.TestCase):
+    def tearDown(self):
+        self.assertEqual(worker_pids(), [], "regex worker processes left behind")
+
+    def proc_limits(self, pid):
+        limits = {}
+        for line in Path(f"/proc/{pid}/limits").read_text().splitlines()[1:]:
+            name = line[:26].strip()
+            limits[name] = line[26:].split()[:2]
+        return limits
+
+    def test_limits_are_applied(self):
+        with GuardedPattern("a") as g:
+            g.search("a")
+            limits = self.proc_limits(g._proc.pid)
+        cpu = regex_guard.WORKER_CPU_LIMIT_SECONDS
+        self.assertEqual(limits["Max cpu time"], [str(cpu), str(cpu + 5)])
+        mem = str(regex_guard.WORKER_MEMORY_LIMIT_BYTES)
+        self.assertEqual(limits["Max address space"], [mem, mem])
+
+    def test_maximum_message_size_fits_memory_limit(self):
+        text = "ä" * 65536 + "needle"
+        with GuardedPattern("NEEDLE$") as g:
+            self.assertTrue(g.search(text))
+
+    def test_cpu_limit_ends_runaway_worker(self):
+        with GuardedPattern(EVIL_PATTERN, timeout=30, cpu_limit=1) as g:
+            g.search("a")
+            proc = g._proc
+            start = time.monotonic()
+            with hard_time_limit(15), self.assertRaises(RegexTimeout):
+                g.search(EVIL_CONTENT)
+            self.assertLess(time.monotonic() - start, 10, "the CPU limit, not the 30 s timeout, must end the search")
+        self.assertIn(proc.returncode, (-signal.SIGXCPU, -signal.SIGKILL))
+
+    def test_memory_limit_ends_worker(self):
+        with GuardedPattern("x", memory_limit=64 << 20) as g:
+            g.search("x")
+            proc = g._proc
+            with hard_time_limit(30), self.assertRaises(RegexTimeout):
+                g.search("a" * (100 << 20))
+        self.assertNotEqual(proc.returncode, 0)
+
+    def run_parent(self, mode):
+        import subprocess
+        parent = subprocess.Popen(
+            [sys.executable, "-I", "-c", PARENT_SCRIPT, str(SERVER_DIR), mode],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        worker = int(parent.stdout.readline())
+        self.assertIn(worker, worker_pids())
+        return parent, worker
+
+    def test_worker_dies_when_parent_is_killed(self):
+        parent, worker = self.run_parent("block")
+        time.sleep(0.3)  # worker is now busy with the catastrophic search
+        parent.kill()
+        parent.communicate()
+        self.assertTrue(wait_gone(worker), "worker survived SIGKILL of its parent")
+
+    def test_worker_dies_when_parent_exits_without_cleanup(self):
+        parent, worker = self.run_parent("exit")
+        parent.communicate("go\n")
+        self.assertTrue(wait_gone(worker), "worker survived the abrupt exit of its parent")
+
+    def test_worker_refuses_to_run_if_parent_already_gone(self):
+        """Race: the parent died before the parent-death signal was registered."""
+        import subprocess
+        wrong_parent = os.getpid() + 1_000_000
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", regex_guard._WORKER, str(wrong_parent),
+             str(regex_guard.WORKER_CPU_LIMIT_SECONDS), str(regex_guard.WORKER_MEMORY_LIMIT_BYTES)],
+            input='"a"\n"a"\n', capture_output=True, text=True, env={}, timeout=30,
+        )
+        self.assertEqual(result.returncode, 4)
+        self.assertNotIn("ready", result.stdout)
 
 
 class WaitForMessageRegexTests(unittest.TestCase):
