@@ -246,33 +246,58 @@ class RequestIdAndTimeoutTests(unittest.TestCase):
         os.environ["WHATSAPP_BRIDGE_URL"] = url
         bridge_client.reset_settings()
 
-    def test_request_id_header_and_log(self):
-        with RecordingServer() as bridge, CapturedLogs("INFO", "json") as logs:
-            self.use(bridge.url)
-            bridge_client.get("/api/monitor")
-            bridge_client.get("/api/monitor")
-        ids = []
-        entries = [e for e in logs.entries() if e["event"] == "bridge_request"]
-        self.assertEqual(len(entries), 2)
-        for e in entries:
-            self.assertRegex(e["request_id"], r"^[0-9a-f]{32}$")
-            self.assertEqual((e["method"], e["route"], e["status"]), ("GET", "monitor", 200))
-            self.assertIsInstance(e["duration_ms"], int)
-            ids.append(e["request_id"])
-        self.assertNotEqual(ids[0], ids[1])
-
-    def test_request_id_sent_to_bridge(self):
-        seen = []
-
+    @staticmethod
+    def responder_with_id(ids, seen, status=200):
+        """Bridge stand-in returning the given X-Request-ID values in turn."""
         def respond(handler):
             seen.append(handler.headers.get_all("X-Request-ID"))
-            fakes.json_responder({})(handler)
+            payload = b'{"success": true}'
+            handler.send_response(status)
+            value = ids.pop(0)
+            if value is not None:
+                handler.send_header("X-Request-ID", value)
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+        return respond
 
-        with RecordingServer(respond) as bridge, CapturedLogs("INFO", "json") as logs:
+    def test_bridge_generated_request_id_is_logged(self):
+        bridge_ids = [secrets.token_hex(16), secrets.token_hex(16)]
+        seen = []
+        with RecordingServer(self.responder_with_id(list(bridge_ids), seen)) as bridge, \
+                CapturedLogs("INFO", "json") as logs:
             self.use(bridge.url)
             bridge_client.get("/api/monitor")
-        self.assertEqual(len(seen[0]), 1)
-        self.assertEqual(seen[0][0], logs.entries()[0]["request_id"])
+            bridge_client.get("/api/monitor")
+        self.assertEqual(seen, [None, None], "the client must not send its own request ID")
+        entries = [e for e in logs.entries() if e["event"] == "bridge_request"]
+        self.assertEqual([e["request_id"] for e in entries], bridge_ids)
+        for e in entries:
+            self.assertEqual((e["method"], e["route"], e["status"]), ("GET", "monitor", 200))
+            self.assertIsInstance(e["duration_ms"], int)
+
+    def test_bridge_request_id_on_error_status(self):
+        bridge_id = secrets.token_hex(16)
+        with RecordingServer(self.responder_with_id([bridge_id], [], status=401)) as bridge, \
+                CapturedLogs("INFO", "json") as logs:
+            self.use(bridge.url)
+            bridge_client.get("/api/monitor")
+        entry = [e for e in logs.entries() if e["event"] == "bridge_request"][0]
+        self.assertEqual((entry["request_id"], entry["status"]), (bridge_id, 401))
+
+    def test_foreign_request_id_values_are_not_logged(self):
+        markers = ["10000000001-synthetic-phone", "Synthetic-Person-Name", "0123456789ABCDEF0123456789ABCDEF",
+                   "0123456789abcdef", None]
+        with RecordingServer(self.responder_with_id(list(markers), [])) as bridge, \
+                CapturedLogs("INFO", "json") as logs:
+            self.use(bridge.url)
+            for _ in markers:
+                bridge_client.get("/api/monitor")
+        entries = [e for e in logs.entries() if e["event"] == "bridge_request"]
+        self.assertEqual(len(entries), len(markers))
+        self.assertTrue(all(e["request_id"] is None for e in entries))
+        for m in filter(None, markers):
+            self.assertNotIn(m, logs.text)
 
     def test_read_timeout(self):
         import time

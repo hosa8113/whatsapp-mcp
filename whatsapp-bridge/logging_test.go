@@ -406,57 +406,92 @@ func (e eventsMessage) build() *events.Message {
 
 // --- request IDs -------------------------------------------------------------------
 
-func TestRequestIDHandling(t *testing.T) {
+func TestRequestIDsAreAlwaysServerGenerated(t *testing.T) {
 	buf := captureLogs(t, slog.LevelInfo, true)
 	token := newTestToken(t)
 	mux := http.NewServeMux()
+	var handlerIDs []string
 	mux.HandleFunc("/api/policy", func(w http.ResponseWriter, r *http.Request) {
-		if requestIDOf(r.Context()) == "" {
-			t.Error("request ID missing in handler context")
-		}
+		handlerIDs = append(handlerIDs, requestIDOf(r.Context()))
 		w.WriteHeader(http.StatusOK)
 	})
 	h := newRESTServer(Config{Token: token}, mux).Handler
-	valid := "a1b2c3d4-e5f6-7890-abcd-ef0123456789"
+
+	const (
+		markerPhoneID = "41790000000-10000000001-synthetic"
+		markerNameID  = "Synthetic-Person-Name-Marker"
+		validHexID    = "0123456789abcdef0123456789abcdef"
+	)
 	cases := []struct {
 		name    string
 		headers []string
-		keep    bool
+		auth    bool
+		status  int
 	}{
-		{"valid", []string{valid}, true},
-		{"missing", nil, false},
-		{"invalid characters", []string{"abc def\nlevel=ERROR"}, false},
-		{"too short", []string{"abc123"}, false},
-		{"too long", []string{strings.Repeat("a", 65)}, false},
-		{"multiple", []string{valid, valid}, false},
+		{"synthetic phone number", []string{markerPhoneID}, true, 200},
+		{"synthetic name", []string{markerNameID}, true, 200},
+		{"formally valid hex id", []string{validHexID}, true, 200},
+		{"multiple headers", []string{validHexID, markerNameID}, true, 200},
+		{"no header", nil, true, 200},
+		{"unauthenticated with phone marker", []string{markerPhoneID}, false, 401},
+		{"unauthenticated with valid hex id", []string{validHexID}, false, 401},
 	}
+	seen := map[string]bool{}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			buf.Reset()
-			req := httptest.NewRequest(http.MethodGet, "/api/policy?jid="+markerPhone, nil)
-			req.Header.Set("Authorization", "Bearer "+token)
+			req := httptest.NewRequest(http.MethodGet, "/api/policy", nil)
+			if c.auth {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
 			for _, v := range c.headers {
 				req.Header.Add(requestIDHeader, v)
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
-			got := rec.Header().Get(requestIDHeader)
-			if c.keep && got != valid {
-				t.Fatalf("valid ID not kept: %q", got)
+			if rec.Code != c.status {
+				t.Fatalf("status %d, want %d", rec.Code, c.status)
 			}
-			if !c.keep && (got == "" || !requestIDPattern.MatchString(got) || len(got) != 32) {
-				t.Fatalf("no generated ID: %q", got)
+			got := rec.Header().Values(requestIDHeader)
+			if len(got) != 1 || !requestIDPattern.MatchString(got[0]) {
+				t.Fatalf("response must carry exactly one server-generated ID, got %q", got)
 			}
+			if seen[got[0]] {
+				t.Fatal("request ID reused")
+			}
+			seen[got[0]] = true
 			var entry map[string]interface{}
 			if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &entry); err != nil {
 				t.Fatalf("log line: %v %q", err, buf.String())
 			}
-			if entry["event"] != "rest_request" || entry["request_id"] != got || entry["route"] != "policy" ||
-				entry["method"] != "GET" || entry["status"] != float64(200) || entry["duration_ms"] == nil {
+			if entry["event"] != "rest_request" || entry["request_id"] != got[0] || entry["route"] != "policy" ||
+				entry["method"] != "GET" || entry["status"] != float64(c.status) || entry["duration_ms"] == nil {
 				t.Fatalf("unexpected log entry: %v", entry)
 			}
-			assertNoMarkers(t, buf.String(), token, "jid=")
+			if c.auth && handlerIDs[len(handlerIDs)-1] != got[0] {
+				t.Fatal("handler context carries a different ID than the response")
+			}
+			out := buf.String() + strings.Join(got, "")
+			for _, marker := range []string{markerPhoneID, markerNameID, validHexID, "10000000001", token} {
+				if strings.Contains(out, marker) {
+					t.Fatalf("incoming value %q reached logs or response", marker)
+				}
+			}
 		})
+	}
+	if len(seen) != len(cases) {
+		t.Fatalf("expected %d distinct IDs, got %d", len(cases), len(seen))
+	}
+}
+
+func TestNewRequestIDFormatAndUniqueness(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 1000; i++ {
+		id := newRequestID()
+		if !requestIDPattern.MatchString(id) || seen[id] {
+			t.Fatalf("invalid or duplicate ID %q", id)
+		}
+		seen[id] = true
 	}
 }
 

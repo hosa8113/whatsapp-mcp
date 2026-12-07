@@ -2,8 +2,10 @@
 
 - Every request carries "Authorization: Bearer <token>" and only goes to the
   configured bridge base URL plus a fixed API path.
-- Every request carries a random X-Request-ID that also appears in the
-  bridge's logs; only metadata (ID, method, route, status, duration) is logged.
+- The bridge generates a random X-Request-ID for every request and returns
+  it; that ID is logged here for correlation with the bridge logs. No ID is
+  sent: the bridge would ignore it. Only metadata (ID, method, route, status,
+  duration) is logged.
 - Redirects are never followed, so the header cannot leak to another host.
 - trust_env is disabled: proxy variables and ~/.netrc can neither reroute the
   request nor replace the Authorization header.
@@ -15,7 +17,7 @@
 """
 
 import logging
-import secrets
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -72,8 +74,15 @@ def reset_settings() -> None:
     _settings = None
 
 
-def new_request_id() -> str:
-    return secrets.token_hex(16)
+_BRIDGE_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def bridge_request_id(response: Optional[requests.Response]) -> Optional[str]:
+    """The bridge-generated request ID, or None if absent or not in the bridge's format."""
+    if response is None:
+        return None
+    value = response.headers.get("X-Request-ID", "")
+    return value if _BRIDGE_REQUEST_ID.fullmatch(value) else None
 
 
 def error_category(exc: BaseException) -> str:
@@ -128,10 +137,10 @@ def request(
     if path not in ALLOWED_PATHS:
         raise ValueError("Unsupported bridge path")
     settings = get_settings()
-    request_id = new_request_id()
     route = path.rsplit("/", 1)[-1]
     start = time.monotonic()
     deadline = start + timeout.total
+    response = None
     try:
         with requests.Session() as session:
             session.trust_env = False
@@ -143,7 +152,6 @@ def request(
                 headers={
                     "Authorization": f"Bearer {settings.token}",
                     "Accept": "application/json",
-                    "X-Request-ID": request_id,
                 },
                 timeout=(timeout.connect, timeout.read),
                 allow_redirects=False,
@@ -156,10 +164,10 @@ def request(
             finally:
                 response.close()
     except requests.RequestException as exc:
-        log_event(logging.WARNING, "bridge_request_failed", request_id=request_id, method=method, route=route,
+        log_event(logging.WARNING, "bridge_request_failed", request_id=bridge_request_id(response), method=method, route=route,
                   error=error_category(exc), duration_ms=int((time.monotonic() - start) * 1000))
         raise
-    log_event(logging.INFO, "bridge_request", request_id=request_id, method=method, route=route,
+    log_event(logging.INFO, "bridge_request", request_id=bridge_request_id(response), method=method, route=route,
               status=response.status_code, duration_ms=int((time.monotonic() - start) * 1000))
     return response
 

@@ -38,8 +38,8 @@ This fork will receive improvements over time. Planned and candidate items are t
 
 ### Prerequisites
 
-- Go
-- Python 3.6+
+- Go **1.26.11 or newer** (1.26.2 has known standard library vulnerabilities in TLS, `net/http` and `os.Root`) and a C compiler (CGO, for SQLite)
+- Python 3.11+
 - Anthropic Claude Desktop app (or Cursor)
 - UV (Python package manager), install with `curl -LsSf https://astral.sh/uv/install.sh | sh`
 - FFmpeg (_optional_) - Only needed for audio messages. If you want to send audio files as playable WhatsApp voice messages, they must be in `.ogg` Opus format. With FFmpeg installed, the MCP server will automatically convert non-Opus audio files. Without FFmpeg, you can still send raw audio files using the `send_file` tool.
@@ -170,6 +170,18 @@ Limit rationale: request bodies only carry text and paths (WhatsApp allows 65 53
 **Windows:** Unix mode bits are not an access control there and the bridge only warns about it. Restrict the runtime directories with NTFS ACLs to your account, e.g. `icacls store /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"` (same for `media`). The MCP server refuses media access on platforms without `O_NOFOLLOW`/`dir_fd`. **WSL:** keep the repository on the Linux filesystem (e.g. `~/…`); on Windows drives (`/mnt/c`) permissions are not enforced and the bridge refuses to start.
 
 Existing installations: the database files stay in `store/` and are not moved. Media previously downloaded to `store/<chat>/…` is not moved or deleted; new downloads go to `media/downloads/`. Files to send must now be copied into the upload directory first.
+
+### Building the bridge
+
+Build with an explicitly selected, patched toolchain so that an older system Go (or an automatic toolchain switch) is never used by accident:
+
+```bash
+cd whatsapp-bridge
+GOTOOLCHAIN=local GOFLAGS=-mod=readonly CGO_ENABLED=1 ~/.local/opt/go1.26.11/bin/go build -o whatsapp-client .
+go version whatsapp-client   # must print go1.26.11 (or newer)
+```
+
+Adjust the path to where Go 1.26.11 or newer is installed. Run `go vet`, `go test` and `govulncheck` with the same toolchain (put its `bin` directory first in `PATH`, because `govulncheck` uses the `go` command found there).
 
 ### Windows Compatibility
 
@@ -344,7 +356,7 @@ time=2026-12-07T14:05:13.001+01:00 level=WARN component=bridge event=rest_reques
 
 **whatsmeow logs:** whatsmeow writes JIDs, message IDs, contact data and complete protocol nodes (on `DEBUG` the entire send/receive traffic) into its log arguments. The bridge therefore never logs library text: neither the arguments nor the format strings. A fixed list of diagnostically relevant library messages is mapped to own events (e.g. `whatsmeow_client_outdated`, `whatsmeow_temporary_ban`, `whatsmeow_session_invalidated`, `whatsmeow_stream_error`, `whatsmeow_keepalive_timeout`, `whatsmeow_decrypt_failed`); every other library message becomes `library_log` with only module and level. A test verifies that each mapped message still exists after a whatsmeow update. The MCP SDK's own log records are reduced to `library_log` with the logger name (and exception type) in the same way.
 
-**Request IDs:** the MCP server sends a random 128-bit `X-Request-ID` (32 hex characters) with every bridge call. The bridge accepts IDs of 16–64 characters `[A-Za-z0-9-]` (one header only), otherwise generates its own, returns it in the response header and logs it with method, registered route name, status and duration — never the URL, query or body. Failed authentication is logged as `status=401 auth_failed=true` without any token data.
+**Request IDs:** the bridge generates a new random 128-bit request ID (32 hex characters, `crypto/rand`) for **every** request — including rejected ones (`401`) — returns it in the `X-Request-ID` response header and logs it with method, registered route name, status and duration (never the URL, query or body). Incoming `X-Request-ID` headers are ignored, so a caller cannot inject text (e.g. names or phone numbers) into the logs. The MCP server sends no request ID; it logs the ID returned by the bridge (only if it has the bridge's format) for correlation. Failed authentication is logged as `status=401 auth_failed=true` without any token data.
 
 ### Timeouts
 
