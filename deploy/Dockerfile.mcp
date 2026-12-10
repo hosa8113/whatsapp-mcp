@@ -43,7 +43,7 @@ COPY --from=build --chown=0:0 /app/.venv /app/.venv
 COPY --chown=0:0 --chmod=0644 whatsapp-mcp-server/main.py whatsapp-mcp-server/config.py whatsapp-mcp-server/bridge_client.py \
      whatsapp-mcp-server/privacy.py whatsapp-mcp-server/send_guard.py whatsapp-mcp-server/whatsapp.py \
      whatsapp-mcp-server/media_files.py whatsapp-mcp-server/audio.py whatsapp-mcp-server/regex_guard.py \
-     whatsapp-mcp-server/app_logging.py /app/
+     whatsapp-mcp-server/app_logging.py whatsapp-mcp-server/lifecycle.py whatsapp-mcp-server/shutdown.py /app/
 RUN /app/.venv/bin/python -m compileall -q --invalidation-mode checked-hash /app/*.py
 
 # No tool groups by default; send is never enabled implicitly. Without tool

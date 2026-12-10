@@ -19,6 +19,10 @@ never gets to call close():
 - RLIMIT_CPU caps the worker's total CPU time (SIGXCPU/SIGKILL).
 - RLIMIT_AS caps its address space (memory errors end the worker).
 
+Each worker is registered with shutdown.py, so a server shutdown kills it at
+once; a worker that would start after the shutdown began is killed and the
+search fails with RegexTimeout.
+
 The limits are set inside the worker, not through preexec_fn, which is not
 safe in a multi-threaded parent. They are resource limits, not a sandbox:
 the worker still runs with the user's file system and network permissions.
@@ -32,6 +36,8 @@ import os
 import selectors
 import subprocess
 import sys
+
+import shutdown
 
 MATCH_TIMEOUT_SECONDS = 1.0
 STARTUP_TIMEOUT_SECONDS = 10.0
@@ -135,6 +141,9 @@ class GuardedPattern:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env={}, text=True, close_fds=True,
             )
+            if not shutdown.register_child("regex_worker", self._proc):
+                self.close()
+                raise RegexTimeout("regular expression worker not started: the server is shutting down")
             self._send(self.pattern)
             if self._readline(STARTUP_TIMEOUT_SECONDS) != "ready":
                 self.close()
@@ -149,6 +158,7 @@ class GuardedPattern:
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+        shutdown.unregister_child(proc)
         for stream in (proc.stdin, proc.stdout):
             try:
                 stream.close()

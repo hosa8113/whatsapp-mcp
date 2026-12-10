@@ -16,21 +16,26 @@ import media_files
 import privacy
 import regex_guard
 import send_guard
+import shutdown
 from app_logging import log_event
 from config import resolve_messages_db_path
 
 MESSAGES_DB_PATH = resolve_messages_db_path()
 # How often wait_for_message re-verifies the bridge policy while waiting
 WAIT_POLICY_RECHECK_SECONDS = 5.0
-# wait_for_message blocks the (single-threaded) MCP server while waiting
+# wait_for_message occupies the MCP server's single tool slot while waiting
 MAX_WAIT_SECONDS = 120.0
 WAIT_POLL_INTERVAL_SECONDS = 0.5
 # Python's re has no time limit; short patterns limit (but do not exclude)
 # catastrophic backtracking. See README.
 MAX_CONTENT_PATTERN_LENGTH = 200
-# Monotonic clock and sleep used by wait_for_message (replaced in tests)
+# Monotonic clock and sleep used by wait_for_message (replaced in tests).
+# The sleep ends early when the server shuts down.
 _clock = time.monotonic
-_sleep = time.sleep
+_sleep = shutdown.wait
+
+WAIT_STOPPED = "Stopped waiting: the MCP server is shutting down"
+NOT_SENT_SHUTTING_DOWN = "Not sent: the MCP server is shutting down"
 
 
 def validate_wait_arguments(timeout_seconds, content_pattern) -> Optional[str]:
@@ -714,6 +719,17 @@ def _definitely_not_sent(exc: Exception) -> bool:
     return False
 
 
+def _post_send(payload: dict, timeout=bridge_client.DEFAULT_TIMEOUT):
+    """POST /api/send, unless the server is shutting down (then None: not sent).
+
+    The only place that hands a message to the bridge; never retried.
+    """
+    if not shutdown.begin_send():
+        log_event(logging.INFO, "send_not_started", reason="shutting_down")
+        return None
+    return bridge_client.post("/api/send", json=payload, timeout=timeout)
+
+
 def send_message(recipient: str, message: str, reply_id: str = None, reply_type: str = None, context_id: str = None) -> Tuple[bool, str]:
     try:
         # Validate input
@@ -734,7 +750,9 @@ def send_message(recipient: str, message: str, reply_id: str = None, reply_type:
             if context_id:
                 payload["context_id"] = context_id
         
-        response = bridge_client.post("/api/send", json=payload)
+        response = _post_send(payload)
+        if response is None:
+            return False, NOT_SENT_SHUTTING_DOWN
         
         return _send_result(response)
             
@@ -770,7 +788,9 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": checked_path
         }
         
-        response = bridge_client.post("/api/send", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
+        response = _post_send(payload, timeout=bridge_client.MEDIA_TIMEOUT)
+        if response is None:
+            return False, NOT_SENT_SHUTTING_DOWN
         
         return _send_result(response)
             
@@ -803,9 +823,11 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
                     "recipient": recipient,
                     "media_path": voice_path
                 }
-                response = bridge_client.post("/api/send", json=payload, timeout=bridge_client.MEDIA_TIMEOUT)
+                response = _post_send(payload, timeout=bridge_client.MEDIA_TIMEOUT)
         except (media_files.MediaFileError, audio.AudioConversionError) as e:
             return False, str(e)
+        if response is None:
+            return False, NOT_SENT_SHUTTING_DOWN
         
         return _send_result(response)
             
@@ -911,6 +933,9 @@ def wait_for_message(
     connection (fresh dynamic allowlist), the bridge policy is re-verified
     periodically, and both are checked again right before a message is
     returned. Any failure denies access.
+
+    When the MCP server shuts down, the wait ends at the next poll (the sleep
+    is interrupted) without returning a message.
     """
     # Validate before any database or bridge access
     error = validate_wait_arguments(timeout_seconds, content_pattern)
@@ -946,6 +971,8 @@ def wait_for_message(
         deadline = _clock() + timeout_seconds
         next_policy_check = _clock() + WAIT_POLICY_RECHECK_SECONDS
         while _clock() < deadline:
+            if shutdown.stopping():
+                return {"success": False, "message": WAIT_STOPPED}
             if _clock() >= next_policy_check:
                 privacy.verify_bridge_policy()
                 next_policy_check = _clock() + WAIT_POLICY_RECHECK_SECONDS
@@ -986,6 +1013,8 @@ def wait_for_message(
             "message": f"Timed out after {timeout_seconds}s waiting for a matching message",
         }
     except regex_guard.RegexTimeout:
+        if shutdown.stopping():
+            return {"success": False, "message": WAIT_STOPPED}
         log_event(logging.WARNING, "wait_for_message_regex_timeout")
         return {"success": False, "message": "content_pattern evaluation took longer than "
                 f"{regex_guard.MATCH_TIMEOUT_SECONDS:g} s and was aborted; use a simpler pattern"}

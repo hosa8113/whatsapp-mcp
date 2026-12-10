@@ -167,14 +167,28 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(entries[-1]["exception_type"], "ValueError")
 
     def test_no_print_or_stdout_in_server_code(self):
+        # The single permitted use: lifecycle._CountingStdout hands the SDK's own
+        # stdout writer the same file it would create itself (sys.stdout.buffer).
+        permitted = []
         for path in SERVER_DIR.glob("*.py"):
             tree = ast.parse(path.read_text())
+            parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
                     to_stderr = any(k.arg == "file" and ast.unparse(k.value) == "sys.stderr" for k in node.keywords)
                     self.assertTrue(to_stderr, f"{path.name}:{node.lineno} prints to stdout")
                 if isinstance(node, ast.Attribute) and ast.unparse(node) == "sys.stdout":
+                    scope = node
+                    while scope in parents and not isinstance(scope, ast.FunctionDef):
+                        scope = parents[scope]
+                    klass = parents.get(scope)
+                    if (path.name == "lifecycle.py" and ast.unparse(parents[node]) == "sys.stdout.buffer"
+                            and getattr(scope, "name", None) == "__init__"
+                            and getattr(klass, "name", None) == "_CountingStdout"):
+                        permitted.append(node.lineno)
+                        continue
                     self.fail(f"{path.name}:{node.lineno} uses sys.stdout")
+        self.assertEqual(len(permitted), 1)
 
 
 class PrivacyInLogsTests(unittest.TestCase):

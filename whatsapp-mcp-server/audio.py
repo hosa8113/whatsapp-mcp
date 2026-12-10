@@ -5,16 +5,23 @@ input descriptor from stdin and writes to stdout, which is copied into the
 output descriptor with a size limit. The input protocol whitelist only
 allows "pipe", so container formats that reference other resources (e.g.
 playlists) cannot make ffmpeg open local files or URLs. No shell is used.
+ffmpeg gets only PATH as its environment, so no token or other configuration
+is inherited. The process is registered with shutdown.py: a server shutdown
+kills it, and the conversion then fails, so nothing is sent.
 """
 
 import os
 import subprocess
 import threading
 
+import shutdown
+
 
 class AudioConversionError(Exception):
     """Conversion failed. The message never contains ffmpeg output or file contents."""
 
+
+STOPPED = "Not sent: audio conversion was stopped because the MCP server is shutting down"
 
 FFMPEG_COMMAND = (
     "ffmpeg",
@@ -33,15 +40,25 @@ FFMPEG_COMMAND = (
 )
 
 
+def ffmpeg_environment() -> dict:
+    return {"PATH": os.environ.get("PATH") or os.defpath}
+
+
 def convert_fd_to_opus_ogg(in_fd: int, out_fd: int, max_output_bytes: int, timeout_seconds: float) -> int:
     """Convert audio from in_fd into Ogg Opus written to out_fd; returns the output size."""
     os.lseek(in_fd, 0, os.SEEK_SET)
     try:
         proc = subprocess.Popen(
-            FFMPEG_COMMAND, stdin=in_fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True
+            FFMPEG_COMMAND, stdin=in_fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True,
+            env=ffmpeg_environment(),
         )
     except FileNotFoundError:
         raise AudioConversionError("ffmpeg is not installed; send an .ogg Opus file or use send_file") from None
+    if not shutdown.register_child("ffmpeg", proc):
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        raise AudioConversionError(STOPPED)
 
     timed_out = threading.Event()
 
@@ -74,7 +91,10 @@ def convert_fd_to_opus_ogg(in_fd: int, out_fd: int, max_output_bytes: int, timeo
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        shutdown.unregister_child(proc)
 
+    if shutdown.stopping():
+        raise AudioConversionError(STOPPED)
     if timed_out.is_set():
         raise AudioConversionError("audio conversion timed out")
     if too_large:

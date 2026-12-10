@@ -6,6 +6,7 @@ import sys
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 import bridge_client
+import lifecycle
 import privacy
 import send_guard
 from app_logging import configure_logging, log_event
@@ -385,18 +386,21 @@ TOOL_GROUPS = {
 }
 
 
-def build_server(groups) -> FastMCP:
+def build_server(groups, runner: Optional[lifecycle.ToolRunner] = None) -> FastMCP:
     """Create the MCP server with only the tools of the given groups.
 
     Tools are registered once; the set cannot change during a session.
     Unregistered tools are absent from tools/list and rejected by tools/call.
+    Every tool runs through the runner: in a worker thread, one call at a
+    time, so the event loop can handle EOF and signals (see lifecycle.py).
     """
+    runner = runner or lifecycle.ToolRunner()
     server = FastMCP("whatsapp")
     registered = set()
     for group in groups:
         for fn in TOOL_GROUPS[group]:
             if fn.__name__ not in registered:
-                server.add_tool(fn)
+                server.add_tool(runner.wrap(fn))
                 registered.add(fn.__name__)
     return server
 
@@ -413,6 +417,8 @@ def effective_groups(groups) -> tuple:
 
 
 if __name__ == "__main__":
+    # SIGTERM/SIGINT end the server in a controlled way from now on
+    lifecycle.install_signal_handlers()
     # Files created by this process (temporary audio) are private
     os.umask(0o077)
 
@@ -433,9 +439,10 @@ if __name__ == "__main__":
         sys.exit(2)
 
     groups = effective_groups(groups)
-    mcp = build_server(groups)
+    runner = lifecycle.ToolRunner()
+    mcp = build_server(groups, runner)
     log_event(
         logging.INFO, "mcp_server_starting", tool_groups=",".join(groups) or "none",
         tools=sum(len(TOOL_GROUPS[g]) for g in groups), timezone=log_config.tz_name,
     )
-    mcp.run(transport='stdio')
+    lifecycle.run_stdio(mcp, runner)
