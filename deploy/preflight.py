@@ -1,0 +1,1419 @@
+#!/usr/bin/env python3
+"""Deployment preflight and Compose wrapper core (Python standard library only).
+
+Called by deploy/compose.sh and deploy/init-account.sh; not meant to be used
+directly. One WhatsApp account = one Compose project "wa-<account>" with its
+own configuration file, networks, volumes, upload directory and token file.
+
+  preflight.py compose <account> <operation>   operations: see OPERATIONS
+  preflight.py init <account> [--plan]          explicit account initialisation
+
+Rules:
+- The account file is parsed strictly (KEY=VALUE, known keys, restricted
+  characters); it is never sourced by a shell or evaluated.
+- Compose gets a clean environment with exactly the validated WA_* values,
+  an explicit engine endpoint and an empty private DOCKER_CONFIG; no .env
+  file, no build, no pull, no arbitrary Compose arguments.
+- Every inventory (networks, routes, volumes, containers, images) is read-only;
+  a failed or ambiguous inventory denies. Resources are created only by the
+  init command (volumes, the upload directory) and by Compose itself
+  (networks, containers). Nothing is ever deleted, pruned or adopted.
+- Output never contains token contents, recipients or chat allowlists.
+
+The wrapper is not a security boundary against a user who can talk to the
+container engine directly (see README, "Compose deployment").
+"""
+
+from __future__ import annotations
+
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+COMPOSE_FILE = HERE / "compose.yaml"
+SECRET_BIND_FILE = HERE / "compose.secret-bind.yaml"
+
+CONTAINER_UID = 10001
+CONTAINER_GID = 10001
+BRIDGE_PORT = 8080
+# Must match policySemanticsVersion (Go) and POLICY_VERSION (Python).
+POLICY_VERSION = 2
+# Oldest source state that may be deployed with this Compose file: it has
+# WHATSAPP_BRIDGE_INTERNAL_HTTP and the controlled MCP lifecycle (stage
+# 07.4b). Older images are refused; this also excludes any bridge without the
+# server-side send policy (before 8ac88a2).
+MIN_REVISION = "754122c706a7563608cc537d0178c3d29f9d9d73"
+LABEL = "ch.klf.whatsapp-mcp"
+VOLUME_KINDS = ("session", "messages", "downloads")
+IMAGE_TITLES = {"BRIDGE_IMAGE": "whatsapp-bridge", "MCP_IMAGE": "whatsapp-mcp-server"}
+# /28 by default: gateway + bridge + up to 12 concurrent MCP one-off
+# containers. /29 leaves only 4 MCP addresses; prefixes shorter than /24 only
+# raise the chance of colliding with other networks.
+PREFIX_MIN, PREFIX_MAX = 24, 28
+PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+OPERATIONS = ("config", "validate", "status", "start-bridge", "stop-bridge", "run-mcp", "pair")
+# Container states that do not hold the session open; any other state counts
+# (created and restarting containers are about to run).
+INACTIVE_STATES = frozenset({"exited", "stopped", "dead"})
+ENGINE_OPERATIONS = ("status", "start-bridge", "stop-bridge", "run-mcp", "pair")
+MAX_CONFIG_BYTES = 16 * 1024
+MAX_TOKEN_FILE_BYTES = 1024
+COMPOSE_MIN_VERSION = (2, 24, 4)  # "!reset" in compose.secret-bind.yaml
+DEFAULT_COMPOSE_BIN = "~/.local/opt/docker-compose-v5.8.1/docker-compose"
+TOOL_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+ACCOUNT_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
+_IPV4_RE = re.compile(r"(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}")
+_SUBNET_RE = re.compile(_IPV4_RE.pattern + r"/[1-9][0-9]?")
+_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+)+")
+_IMAGE_RE = re.compile(
+    r"(?P<repo>[a-z0-9][a-z0-9._-]*(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]*)+)"
+    r"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?")
+_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_LIST_RE = re.compile(r"[0-9A-Za-z@.:_+-]+(?:,[0-9A-Za-z@.:_+-]+)*")
+_ENDPOINT_RE = re.compile(r"unix://(?:/[A-Za-z0-9._-]+)+")
+_KEY_LINE_RE = re.compile(r"([A-Z][A-Z0-9_]*)=(.*)")
+_SAFE_VALUE_RE = re.compile(r"[A-Za-z0-9@%+,./:=_-]*")
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
+_TOKEN_MARKERS = ("changeme", "change_me", "change-me", "replaceme", "replace_me", "replace-me",
+                  "example", "placeholder", "your_token", "your-token", "yourtoken")
+
+# Paths an upload directory must never be or contain
+_SYSTEM_TREES = ("/proc", "/sys", "/dev", "/run", "/boot", "/etc", "/bin", "/sbin", "/usr",
+                 "/lib", "/lib32", "/lib64", "/libx32", "/var/lib/docker", "/var/lib/containers")
+_NOT_ITSELF = ("/", "/home", "/root", "/tmp", "/var", "/var/tmp", "/srv", "/opt", "/mnt", "/media")
+
+
+class DeployError(Exception):
+    """A check failed; the message names keys and resources, never secret values."""
+
+    exit_code = 1
+
+
+class UsageError(DeployError):
+    exit_code = 2
+
+
+def eprint(*parts: object) -> None:
+    print(*parts, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Account configuration
+# --------------------------------------------------------------------------
+
+def check_account_id(value: str) -> str:
+    if not isinstance(value, str) or not ACCOUNT_RE.fullmatch(value):
+        raise UsageError("account id must be 1-32 characters: a-z, 0-9 and inner hyphens")
+    return value
+
+
+def parse_ipv4(key: str, value: str) -> ipaddress.IPv4Address:
+    """Canonical dotted decimal only (no leading zeros, octal, hex or short forms)."""
+    if not _IPV4_RE.fullmatch(value):
+        raise DeployError(f"{key}: must be a canonical IPv4 address")
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise DeployError(f"{key}: must be a canonical IPv4 address") from None
+    if str(address) != value:
+        raise DeployError(f"{key}: must be a canonical IPv4 address")
+    return address
+
+
+def parse_subnet(key: str, value: str) -> ipaddress.IPv4Network:
+    if not _SUBNET_RE.fullmatch(value):
+        raise DeployError(f"{key}: must be a canonical IPv4 subnet A.B.C.D/P")
+    address, prefix = value.split("/")
+    parse_ipv4(key, address)
+    if not PREFIX_MIN <= int(prefix) <= PREFIX_MAX:
+        raise DeployError(f"{key}: prefix must be /{PREFIX_MIN} to /{PREFIX_MAX} (default /28)")
+    try:
+        network = ipaddress.IPv4Network(value, strict=True)
+    except ValueError:
+        raise DeployError(f"{key}: host bits must be zero") from None
+    if str(network) != value:
+        raise DeployError(f"{key}: must be a canonical IPv4 subnet A.B.C.D/P")
+    if not any(network.subnet_of(private) for private in PRIVATE_NETWORKS):
+        raise DeployError(f"{key}: must lie completely inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16")
+    return network
+
+
+def gateway_of(network: ipaddress.IPv4Network) -> ipaddress.IPv4Address:
+    """The address Docker and Podman give the network's gateway by default."""
+    return network.network_address + 1
+
+
+def check_path_syntax(key: str, value: str) -> str:
+    if not _PATH_RE.fullmatch(value) or os.path.normpath(value) != value or len(value) > 1024:
+        raise DeployError(f"{key}: must be a normalised absolute path of A-Z a-z 0-9 . _ - components")
+    if any(part in (".", "..") for part in value.split("/")):
+        raise DeployError(f"{key}: must not contain . or .. components")
+    return value
+
+
+def check_image_ref(key: str, value: str) -> str:
+    m = _IMAGE_RE.fullmatch(value)
+    if not m or len(value) > 512:
+        raise DeployError(f"{key}: must be an image reference repository[:tag][@sha256:digest]")
+    if not m.group("tag") and not m.group("digest"):
+        raise DeployError(f"{key}: needs an explicit tag or digest (no implicit latest)")
+    if m.group("tag") == "latest":
+        raise DeployError(f"{key}: the tag latest is not allowed")
+    return value
+
+
+def _choice(*allowed: str) -> Callable[[str, str], str]:
+    def check(key: str, value: str) -> str:
+        if value not in allowed:
+            raise DeployError(f"{key}: must be one of: {', '.join(allowed)}")
+        return value
+    return check
+
+
+def _list_value(key: str, value: str) -> str:
+    if value and (not _LIST_RE.fullmatch(value) or len(value) > 8192):
+        raise DeployError(f"{key}: must be a comma-separated list without spaces")
+    return value
+
+
+def _tool_groups(key: str, value: str) -> str:
+    if not value:
+        return value
+    groups = value.split(",")
+    if len(set(groups)) != len(groups) or not set(groups) <= {"read", "send", "media", "admin"}:
+        raise DeployError(f"{key}: must be a comma-separated subset of read, send, media, admin")
+    return value
+
+
+def _send_mode(key: str, value: str) -> str:
+    if value == "all":
+        raise DeployError(f"{key}: all is only allowed with a loopback bridge; use allowlist")
+    return _choice("none", "allowlist")(key, value)
+
+
+def _image_id(key: str, value: str) -> str:
+    if value and not _IMAGE_ID_RE.fullmatch(value):
+        raise DeployError(f"{key}: must be sha256:<64 hex digits>")
+    return value
+
+
+def _endpoint(key: str, value: str) -> str:
+    if value and (not _ENDPOINT_RE.fullmatch(value) or os.path.normpath(value[len("unix://"):]) != value[len("unix://"):]):
+        raise DeployError(f"{key}: must be unix:///<absolute socket path>")
+    return value
+
+
+# key: (required, default, validator)
+SCHEMA: Dict[str, Tuple[bool, str, Callable[[str, str], str]]] = {
+    "ACCOUNT_ID": (True, "", lambda k, v: check_account_id(v)),
+    "RUNTIME": (True, "", _choice("podman", "docker")),
+    "DOCKER_ENDPOINT": (False, "", _endpoint),
+    "BRIDGE_IMAGE": (True, "", check_image_ref),
+    "MCP_IMAGE": (True, "", check_image_ref),
+    "BRIDGE_IMAGE_ID": (False, "", _image_id),
+    "MCP_IMAGE_ID": (False, "", _image_id),
+    "ALLOW_DEV_IMAGES": (False, "false", _choice("true", "false")),
+    "BACKEND_SUBNET": (True, "", lambda k, v: str(parse_subnet(k, v))),
+    "EGRESS_SUBNET": (True, "", lambda k, v: str(parse_subnet(k, v))),
+    "BRIDGE_IP": (True, "", lambda k, v: str(parse_ipv4(k, v))),
+    "UPLOAD_DIR": (True, "", check_path_syntax),
+    "TOKEN_FILE": (True, "", check_path_syntax),
+    "SECRET_MOUNT": (False, "compose-secret", _choice("compose-secret", "bind")),
+    "SEND_MODE": (False, "none", _send_mode),
+    "SEND_ALLOWLIST": (False, "", _list_value),
+    "CHAT_SYNC_MODE": (False, "none", _choice("none", "allowlist", "all")),
+    "CHAT_ALLOWLIST": (False, "", _list_value),
+    "ALLOW_MONITOR_WRITE": (False, "false", _choice("true", "false")),
+    "MCP_TOOL_GROUPS": (False, "", _tool_groups),
+    "LOG_LEVEL": (False, "INFO", _choice("DEBUG", "INFO", "WARN", "ERROR")),
+    "LOG_FORMAT": (False, "text", _choice("text", "json")),
+}
+# Never printed (recipients, chats)
+CONFIDENTIAL_KEYS = frozenset({"SEND_ALLOWLIST", "CHAT_ALLOWLIST"})
+
+
+@dataclass(frozen=True)
+class AccountConfig:
+    values: Dict[str, str]
+
+    def __getitem__(self, key: str) -> str:
+        return self.values[key]
+
+    @property
+    def account(self) -> str:
+        return self.values["ACCOUNT_ID"]
+
+    @property
+    def project(self) -> str:
+        return f"wa-{self.account}"
+
+    @property
+    def runtime(self) -> str:
+        return self.values["RUNTIME"]
+
+    @property
+    def backend(self) -> ipaddress.IPv4Network:
+        return ipaddress.IPv4Network(self.values["BACKEND_SUBNET"])
+
+    @property
+    def egress(self) -> ipaddress.IPv4Network:
+        return ipaddress.IPv4Network(self.values["EGRESS_SUBNET"])
+
+    @property
+    def bridge_ip(self) -> ipaddress.IPv4Address:
+        return ipaddress.IPv4Address(self.values["BRIDGE_IP"])
+
+    def network_name(self, kind: str) -> str:
+        return f"wa-{self.account}-{kind}"
+
+    def volume_name(self, kind: str) -> str:
+        return f"wa-{self.account}-{kind}"
+
+
+def parse_config_text(text: str, account: str) -> AccountConfig:
+    """Strict KEY=VALUE parser; nothing is expanded, quoted or executed."""
+    values: Dict[str, str] = {}
+    for number, line in enumerate(text.split("\n"), 1):
+        if line.endswith("\r"):
+            raise DeployError(f"line {number}: CR line endings are not allowed")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = _KEY_LINE_RE.fullmatch(line)
+        if not m:
+            raise DeployError(f"line {number}: expected KEY=VALUE without spaces, quotes or export")
+        key, value = m.groups()
+        if key not in SCHEMA:
+            raise DeployError(f"line {number}: unknown key {key}")
+        if key in values:
+            raise DeployError(f"line {number}: duplicate key {key}")
+        if not _SAFE_VALUE_RE.fullmatch(value):
+            raise DeployError(f"line {number}: {key} contains characters that are not allowed "
+                              "(no spaces, quotes, $, `, \\, ;, |, &, <, >, parentheses or wildcards)")
+        values[key] = value
+    for key, (required, default, check) in SCHEMA.items():
+        if key not in values or values[key] == "":
+            if required:
+                raise DeployError(f"{key} is required")
+            values[key] = default
+        values[key] = check(key, values[key])
+    if values["ACCOUNT_ID"] != account:
+        raise DeployError("ACCOUNT_ID does not match the account name of the file")
+    cfg = AccountConfig(values)
+    _check_config_consistency(cfg)
+    return cfg
+
+
+def _check_config_consistency(cfg: AccountConfig) -> None:
+    v = cfg.values
+    if v["RUNTIME"] == "podman" and v["DOCKER_ENDPOINT"]:
+        raise DeployError("DOCKER_ENDPOINT is only used with RUNTIME=docker (podman uses the user's rootless socket)")
+    if v["RUNTIME"] == "docker" and not v["DOCKER_ENDPOINT"]:
+        raise DeployError("DOCKER_ENDPOINT is required with RUNTIME=docker (no implicit Docker context)")
+    if v["SEND_ALLOWLIST"] and v["SEND_MODE"] != "allowlist":
+        raise DeployError("SEND_ALLOWLIST is only allowed with SEND_MODE=allowlist")
+    if v["CHAT_ALLOWLIST"] and v["CHAT_SYNC_MODE"] != "allowlist":
+        raise DeployError("CHAT_ALLOWLIST is only allowed with CHAT_SYNC_MODE=allowlist")
+    backend, egress, ip = cfg.backend, cfg.egress, cfg.bridge_ip
+    if backend.overlaps(egress):
+        raise DeployError("BACKEND_SUBNET and EGRESS_SUBNET overlap")
+    if ip not in backend:
+        raise DeployError("BRIDGE_IP must lie inside BACKEND_SUBNET")
+    if ip == backend.network_address:
+        raise DeployError("BRIDGE_IP must not be the network address of BACKEND_SUBNET")
+    if ip == backend.broadcast_address:
+        raise DeployError("BRIDGE_IP must not be the broadcast address of BACKEND_SUBNET")
+    if ip == gateway_of(backend):
+        raise DeployError("BRIDGE_IP must not be the gateway address (first host) of BACKEND_SUBNET")
+    for key in ("BRIDGE_IMAGE", "MCP_IMAGE"):
+        if _IMAGE_RE.fullmatch(v[key]).group("repo").rsplit("/", 1)[-1] != IMAGE_TITLES[key]:
+            raise DeployError(f"{key}: repository name must end in /{IMAGE_TITLES[key]}")
+    upload, token = v["UPLOAD_DIR"], v["TOKEN_FILE"]
+    if _overlaps(upload, token) or _overlaps(upload, os.path.dirname(token)):
+        raise DeployError("UPLOAD_DIR must not contain or be inside the directory of TOKEN_FILE")
+
+
+def _within(path: str, parent: str) -> bool:
+    return path == parent or path.startswith(parent.rstrip("/") + "/")
+
+
+def _overlaps(a: str, b: str) -> bool:
+    return _within(a, b) or _within(b, a)
+
+
+# --------------------------------------------------------------------------
+# Host access (injectable for tests)
+# --------------------------------------------------------------------------
+
+@dataclass
+class Paths:
+    config_dir: Path
+    home: Path
+
+    @property
+    def accounts_dir(self) -> Path:
+        return self.config_dir / "accounts"
+
+    @property
+    def run_dir(self) -> Path:
+        return self.config_dir / "run"
+
+    def account_file(self, account: str) -> Path:
+        return self.accounts_dir / f"{account}.conf"
+
+    @property
+    def reserved_file(self) -> Path:
+        return self.config_dir / "reserved-networks.conf"
+
+
+class Host:
+    """Real host: commands without a shell and with a minimal environment."""
+
+    def __init__(self, environ: Optional[Dict[str, str]] = None):
+        self.environ = dict(os.environ if environ is None else environ)
+
+    def getuid(self) -> int:
+        return os.getuid()
+
+    def getgid(self) -> int:
+        return os.getgid()
+
+    def lstat(self, path: str) -> os.stat_result:
+        return os.lstat(path)
+
+    def listdir(self, path: str) -> List[str]:
+        return os.listdir(path)
+
+    def tool_env(self, cfg: Optional[AccountConfig] = None) -> Dict[str, str]:
+        env = {"PATH": TOOL_PATH, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+        for key in ("HOME", "XDG_RUNTIME_DIR"):
+            if self.environ.get(key):
+                env[key] = self.environ[key]
+        if cfg is not None and cfg.runtime == "docker":
+            env["DOCKER_HOST"] = cfg["DOCKER_ENDPOINT"]
+        return env
+
+    def run(self, argv: Sequence[str], cfg: Optional[AccountConfig] = None, timeout: float = 60,
+            env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+        try:
+            r = subprocess.run(list(argv), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               timeout=timeout, env=self.tool_env(cfg) if env is None else env, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise DeployError(f"{os.path.basename(argv[0])} could not be run ({type(exc).__name__})") from None
+        return r.returncode, r.stdout
+
+    def exec(self, argv: Sequence[str], env: Dict[str, str], keep_fds: Iterable[int] = ()) -> None:
+        for fd in keep_fds:
+            os.set_inheritable(fd, True)
+        os.execve(argv[0], list(argv), env)
+
+    def tool(self, name: str) -> str:
+        override = self.environ.get(f"WA_DEPLOY_{name.upper()}_CLI")
+        path = override or shutil.which(name, path=TOOL_PATH)
+        if not path or not os.path.isabs(path) or not os.access(path, os.X_OK):
+            raise DeployError(f"{name} is not installed (or WA_DEPLOY_{name.upper()}_CLI is invalid)")
+        return path
+
+    def isatty(self) -> bool:
+        return os.isatty(0) and os.isatty(1)
+
+
+def resolve_paths(host: Host) -> Paths:
+    env = host.environ
+    home = env.get("HOME") or ""
+    if not os.path.isabs(home):
+        raise DeployError("HOME must be set to an absolute path")
+    config_dir = env.get("WA_DEPLOY_CONFIG_DIR") or os.path.join(
+        env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "whatsapp-mcp-deploy")
+    if not os.path.isabs(config_dir):
+        raise DeployError("WA_DEPLOY_CONFIG_DIR must be an absolute path")
+    return Paths(Path(os.path.normpath(config_dir)), Path(os.path.normpath(home)))
+
+
+def _check_private_dir(host: Host, path: str, what: str) -> None:
+    try:
+        st = host.lstat(path)
+    except FileNotFoundError:
+        raise DeployError(f"{what} does not exist") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise DeployError(f"{what} must be a directory, not a symlink")
+    if st.st_uid != host.getuid():
+        raise DeployError(f"{what} must be owned by the current user")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise DeployError(f"{what} must not be accessible to group or others (chmod 700)")
+
+
+def _check_no_symlink_ancestors(host: Host, path: str, what: str) -> None:
+    current = "/"
+    for part in path.strip("/").split("/")[:-1]:
+        current = os.path.join(current, part)
+        try:
+            st = host.lstat(current)
+        except FileNotFoundError:
+            raise DeployError(f"{what}: a parent directory does not exist") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise DeployError(f"{what}: no path component may be a symlink")
+        if not stat.S_ISDIR(st.st_mode):
+            raise DeployError(f"{what}: a parent path component is not a directory")
+
+
+def read_private_file(host: Host, path: Path, what: str, max_bytes: int) -> str:
+    _check_private_dir(host, str(path.parent), f"directory of {what}")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise DeployError(f"{what} does not exist") from None
+    except OSError:
+        raise DeployError(f"{what} cannot be opened (symlink or permission)") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise DeployError(f"{what} must be a regular file with one hard link")
+        if st.st_uid != host.getuid():
+            raise DeployError(f"{what} must be owned by the current user")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise DeployError(f"{what} must not be accessible to group or others (chmod 600)")
+        if st.st_size > max_bytes:
+            raise DeployError(f"{what} is larger than {max_bytes} bytes")
+        data = os.read(fd, max_bytes + 1)
+    finally:
+        os.close(fd)
+    try:
+        return data.decode("ascii")
+    except UnicodeDecodeError:
+        raise DeployError(f"{what} must be ASCII") from None
+
+
+def load_account(host: Host, paths: Paths, account: str) -> AccountConfig:
+    check_account_id(account)
+    _check_private_dir(host, str(paths.config_dir), "WA_DEPLOY_CONFIG_DIR")
+    text = read_private_file(host, paths.account_file(account), f"account file of {account}", MAX_CONFIG_BYTES)
+    try:
+        return parse_config_text(text, account)
+    except DeployError as exc:
+        raise DeployError(f"account {account}: {exc}") from None
+
+
+def load_other_accounts(host: Host, paths: Paths, account: str) -> List[AccountConfig]:
+    """Every other account file; an unreadable or invalid one denies (fail closed)."""
+    others = []
+    for name in sorted(host.listdir(str(paths.accounts_dir))):
+        if not name.endswith(".conf"):
+            continue
+        other = name[: -len(".conf")]
+        if other == account:
+            continue
+        if not ACCOUNT_RE.fullmatch(other):
+            raise DeployError("the accounts directory contains a file with an invalid account name")
+        others.append(load_account(host, paths, other))
+    return others
+
+
+def load_reserved_networks(host: Host, paths: Paths) -> List[ipaddress.IPv4Network]:
+    """Optional list of networks to keep free (e.g. VPN ranges that are not always routed)."""
+    try:
+        host.lstat(str(paths.reserved_file))
+    except FileNotFoundError:
+        return []
+    text = read_private_file(host, paths.reserved_file, "reserved-networks.conf", MAX_CONFIG_BYTES)
+    nets = []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            net = ipaddress.IPv4Network(line, strict=True)
+        except ValueError:
+            raise DeployError(f"reserved-networks.conf line {number}: not a canonical IPv4 network") from None
+        if str(net) != line:
+            raise DeployError(f"reserved-networks.conf line {number}: not a canonical IPv4 network")
+        nets.append(net)
+    return nets
+
+
+# --------------------------------------------------------------------------
+# Runtime inventory (read-only)
+# --------------------------------------------------------------------------
+
+@dataclass
+class Network:
+    name: str
+    subnets: List[ipaddress.IPv4Network]
+    labels: Dict[str, str]
+    internal: bool
+
+
+@dataclass
+class Route:
+    dst: ipaddress.IPv4Network
+    dev: str
+
+
+@dataclass
+class Inventory:
+    networks: List[Network] = field(default_factory=list)
+    routes: List[Route] = field(default_factory=list)
+    accounts: List[AccountConfig] = field(default_factory=list)
+    reserved: List[ipaddress.IPv4Network] = field(default_factory=list)
+
+
+def runtime_cli(host: Host, cfg: AccountConfig) -> str:
+    cli = host.tool(cfg.runtime)
+    if cfg.runtime == "docker":
+        rc, out = host.run([cli, "--version"], cfg)
+        if rc != 0 or "podman" in out.lower():
+            raise DeployError("docker is the podman wrapper or not working; use RUNTIME=podman")
+    return cli
+
+
+def _json(text: str, what: str):
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise DeployError(f"{what}: unexpected output (inventory failed)") from None
+
+
+def _labels(raw) -> Dict[str, str]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()):
+        return dict(raw)
+    if isinstance(raw, str):  # docker ps: "k=v,k=v"
+        return dict(item.split("=", 1) for item in raw.split(",") if "=" in item) if raw else {}
+    raise DeployError("unexpected label format (inventory failed)")
+
+
+def list_networks(host: Host, cfg: AccountConfig) -> List[Network]:
+    cli = runtime_cli(host, cfg)
+    rc, out = host.run([cli, "network", "ls", "--format", "{{.Name}}"], cfg)
+    if rc != 0:
+        raise DeployError("network inventory failed")
+    names = [n for n in out.split("\n") if n]
+    if any(not _NAME_RE.fullmatch(n) for n in names):
+        raise DeployError("network inventory returned an unexpected name")
+    if not names:
+        return []
+    rc, out = host.run([cli, "network", "inspect", *names], cfg)
+    if rc != 0:
+        raise DeployError("network inspect failed")
+    data = _json(out, "network inspect")
+    if not isinstance(data, list) or len(data) != len(names):
+        raise DeployError("network inspect: unexpected output (inventory failed)")
+    nets = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise DeployError("network inspect: unexpected output (inventory failed)")
+        if "subnets" in item or "name" in item:  # podman
+            name, raw_subnets = item.get("name"), [s.get("subnet") for s in item.get("subnets") or []]
+            labels, internal = _labels(item.get("labels")), bool(item.get("internal"))
+        else:  # docker
+            name = item.get("Name")
+            raw_subnets = [c.get("Subnet") for c in ((item.get("IPAM") or {}).get("Config") or [])]
+            labels, internal = _labels(item.get("Labels")), bool(item.get("Internal"))
+        if not isinstance(name, str):
+            raise DeployError("network inspect: unexpected output (inventory failed)")
+        subnets = []
+        for raw in raw_subnets:
+            try:
+                net = ipaddress.ip_network(raw, strict=False)
+            except (TypeError, ValueError):
+                raise DeployError("network inspect: unexpected subnet (inventory failed)") from None
+            if net.version == 4:
+                subnets.append(net)
+        nets.append(Network(name, subnets, labels, internal))
+    return nets
+
+
+def list_routes(host: Host) -> List[Route]:
+    rc, out = host.run([host.tool("ip"), "-j", "-4", "route", "show", "table", "all"])
+    if rc != 0:
+        raise DeployError("host route inventory failed")
+    data = _json(out, "ip route")
+    if not isinstance(data, list):
+        raise DeployError("ip route: unexpected output (inventory failed)")
+    routes = []
+    for item in data:
+        dst = item.get("dst") if isinstance(item, dict) else None
+        if not isinstance(dst, str):
+            raise DeployError("ip route: unexpected output (inventory failed)")
+        if dst == "default":
+            continue
+        try:
+            net = ipaddress.IPv4Network(dst, strict=False)
+        except ValueError:
+            raise DeployError("ip route: unexpected destination (inventory failed)") from None
+        if net.prefixlen == 0:
+            continue  # a default route is not a conflict
+        routes.append(Route(net, str(item.get("dev") or "")))
+    return routes
+
+
+def own_network_ok(net: Network, cfg: AccountConfig, kind: str) -> bool:
+    expected = {"com.docker.compose.project": cfg.project, f"{LABEL}.account": cfg.account,
+                f"{LABEL}.network": kind}
+    subnet = cfg.backend if kind == "backend" else cfg.egress
+    return (all(net.labels.get(k) == v for k, v in expected.items()) and net.subnets == [subnet]
+            and net.internal == (kind == "backend"))
+
+
+def network_problems(cfg: AccountConfig, inv: Inventory) -> List[str]:
+    ours = {"BACKEND_SUBNET": cfg.backend, "EGRESS_SUBNET": cfg.egress}
+    own_names = {cfg.network_name("backend"): "backend", cfg.network_name("egress"): "egress"}
+    problems, own_subnets = [], []
+    for net in inv.networks:
+        if net.name in own_names:
+            if own_network_ok(net, cfg, own_names[net.name]):
+                own_subnets.extend(net.subnets)
+            else:
+                problems.append(f"runtime network {net.name} exists but does not match this account "
+                                "(labels, subnet or internal flag); it is never adopted")
+            continue
+        if net.labels.get(f"{LABEL}.account") == cfg.account:
+            problems.append(f"runtime network {net.name} carries this account's label under an unexpected name")
+        for key, subnet in ours.items():
+            for other in net.subnets:
+                if other.overlaps(subnet):
+                    problems.append(f"{key} overlaps runtime network {net.name} ({other})")
+    for route in inv.routes:
+        if route.dst in own_subnets:
+            continue  # the route of this account's own, verified network
+        for key, subnet in ours.items():
+            if route.dst.overlaps(subnet):
+                problems.append(f"{key} overlaps host route {route.dst}")
+    for other in inv.accounts:
+        for key, subnet in ours.items():
+            for okey in ("BACKEND_SUBNET", "EGRESS_SUBNET"):
+                if subnet.overlaps(ipaddress.IPv4Network(other[okey])):
+                    problems.append(f"{key} overlaps {okey} of account {other.account}")
+    for net in inv.reserved:
+        for key, subnet in ours.items():
+            if subnet.overlaps(net):
+                problems.append(f"{key} overlaps reserved network {net}")
+    return problems
+
+
+def upload_problems(cfg: AccountConfig, paths: Paths, others: List[AccountConfig]) -> List[str]:
+    upload = cfg["UPLOAD_DIR"]
+    problems = []
+    home = str(paths.home)
+    if upload in _NOT_ITSELF or _within(home, upload):
+        problems.append("UPLOAD_DIR must not be /, a general system directory, HOME or a parent of HOME")
+    if any(_within(upload, tree) for tree in _SYSTEM_TREES):
+        problems.append("UPLOAD_DIR must not be inside a system directory")
+    for what, path in (("the repository", str(REPO)), ("the deployment configuration directory", str(paths.config_dir)),
+                       ("the container storage", os.path.join(home, ".local", "share", "containers"))):
+        if _overlaps(upload, path):
+            problems.append(f"UPLOAD_DIR must not overlap {what}")
+    token_dir = os.path.dirname(cfg["TOKEN_FILE"])
+    if token_dir in _NOT_ITSELF or _within(home, token_dir) or any(_within(token_dir, t) for t in _SYSTEM_TREES):
+        problems.append("TOKEN_FILE must be in a dedicated directory, not in /, HOME, a parent of HOME "
+                        "or a system directory")
+    for what, path in (("the repository", str(REPO)), ("the deployment configuration directory", str(paths.config_dir)),
+                       ("the container storage", os.path.join(home, ".local", "share", "containers"))):
+        if _overlaps(token_dir, path):
+            problems.append(f"TOKEN_FILE must not be inside or contain {what}")
+    for other in others:
+        if _overlaps(upload, other["UPLOAD_DIR"]):
+            problems.append(f"UPLOAD_DIR overlaps the upload directory of account {other.account}")
+        if other["TOKEN_FILE"] == cfg["TOKEN_FILE"]:
+            problems.append(f"TOKEN_FILE is also used by account {other.account}")
+    return problems
+
+
+# --------------------------------------------------------------------------
+# UID/GID mapping, volumes, files
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Mapping:
+    uid: int        # host UID of container UID 10001
+    gid: int
+    root_uid: int   # host UID of container root
+    root_gid: int
+    verified: bool  # False: Docker, assumed identity mapping (no userns-remap)
+
+
+def parse_id_map(text: str) -> List[Tuple[int, int, int]]:
+    entries = []
+    for line in text.strip().splitlines():
+        parts = line.split()
+        if len(parts) != 3 or not all(p.isdigit() for p in parts):
+            raise DeployError("unexpected user namespace map")
+        entries.append((int(parts[0]), int(parts[1]), int(parts[2])))
+    if not entries:
+        raise DeployError("empty user namespace map")
+    return entries
+
+
+def map_id(entries: List[Tuple[int, int, int]], cid: int) -> Optional[int]:
+    for inside, outside, count in entries:
+        if inside <= cid < inside + count:
+            return outside + cid - inside
+    return None
+
+
+def id_mapping(host: Host, cfg: AccountConfig) -> Mapping:
+    if cfg.runtime == "docker":
+        return Mapping(CONTAINER_UID, CONTAINER_GID, 0, 0, False)
+    if host.getuid() == 0:
+        raise DeployError("RUNTIME=podman must be rootless; do not run the wrapper as root")
+    cli = runtime_cli(host, cfg)
+    maps = []
+    for name in ("uid_map", "gid_map"):
+        rc, out = host.run([cli, "unshare", "cat", f"/proc/self/{name}"], cfg)
+        if rc != 0:
+            raise DeployError("rootless podman user namespace cannot be inspected")
+        maps.append(parse_id_map(out))
+    uid, gid = map_id(maps[0], CONTAINER_UID), map_id(maps[1], CONTAINER_GID)
+    root_uid, root_gid = map_id(maps[0], 0), map_id(maps[1], 0)
+    if uid is None or gid is None:
+        raise DeployError("container UID/GID 10001 is not mapped in the rootless user namespace (check /etc/subuid)")
+    if root_uid != host.getuid() or root_gid != host.getgid():
+        raise DeployError("unexpected rootless mapping: container root is not the current user")
+    if uid == host.getuid():
+        raise DeployError("unexpected rootless mapping: container UID 10001 is the current user")
+    return Mapping(uid, gid, root_uid, root_gid, True)
+
+
+@dataclass
+class Volume:
+    name: str
+    labels: Dict[str, str]
+    mountpoint: str
+
+
+def list_volumes(host: Host, cfg: AccountConfig) -> Dict[str, Optional[Volume]]:
+    """This account's volumes by kind (None: missing); foreign or unclear ones deny."""
+    cli = runtime_cli(host, cfg)
+    rc, out = host.run([cli, "volume", "ls", "--format", "{{.Name}}"], cfg)
+    if rc != 0:
+        raise DeployError("volume inventory failed")
+    names = [n for n in out.split("\n") if n]
+    if any(not _NAME_RE.fullmatch(n) for n in names):
+        raise DeployError("volume inventory returned an unexpected name")
+    result: Dict[str, Optional[Volume]] = {}
+    for kind in VOLUME_KINDS:
+        name = cfg.volume_name(kind)
+        if name not in names:
+            result[kind] = None
+            continue
+        rc, out = host.run([cli, "volume", "inspect", name], cfg)
+        data = _json(out, "volume inspect") if rc == 0 else None
+        if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+            raise DeployError(f"volume {name} cannot be inspected")
+        item = data[0]
+        labels = _labels(item.get("Labels"))
+        expected = {f"{LABEL}.account": cfg.account, f"{LABEL}.volume": kind, f"{LABEL}.managed-by": "init-account"}
+        if any(labels.get(k) != v for k, v in expected.items()):
+            raise DeployError(f"volume {name} exists but was not created for this account by init-account; "
+                              "it is never adopted or changed")
+        mountpoint = item.get("Mountpoint")
+        if not isinstance(mountpoint, str) or not os.path.isabs(mountpoint) \
+                or os.path.normpath(mountpoint) != mountpoint or not mountpoint.endswith(f"/{name}/_data"):
+            raise DeployError(f"volume {name} has an unexpected mountpoint")
+        result[kind] = Volume(name, labels, mountpoint)
+    return result
+
+
+def dir_owner_problem(host: Host, path: str, mapping: Mapping, what: str) -> Optional[str]:
+    try:
+        st = host.lstat(path)
+    except FileNotFoundError:
+        return f"{what} does not exist"
+    except PermissionError:
+        return None if not mapping.verified else f"{what} cannot be inspected"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return f"{what} must be a directory, not a symlink"
+    if (st.st_uid, st.st_gid) != (mapping.uid, mapping.gid):
+        return f"{what} must be owned by container UID/GID 10001 (mapped)"
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        return f"{what} must have mode 0700"
+    return None
+
+
+def token_file_problem(host: Host, cfg: AccountConfig, mapping: Mapping) -> Optional[str]:
+    """Metadata of the provisioned token file (its content is checked by init and the bridge)."""
+    path = cfg["TOKEN_FILE"]
+    try:
+        _check_no_symlink_ancestors(host, path, "TOKEN_FILE")
+        _check_private_dir(host, os.path.dirname(path), "directory of TOKEN_FILE")
+    except DeployError as exc:
+        return str(exc)
+    try:
+        st = host.lstat(path)
+    except FileNotFoundError:
+        return "TOKEN_FILE does not exist"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return "TOKEN_FILE must be a regular file, not a symlink"
+    if st.st_nlink != 1:
+        return "TOKEN_FILE must not have additional hard links"
+    if not 0 < st.st_size <= MAX_TOKEN_FILE_BYTES:
+        return f"TOKEN_FILE must contain 1 to {MAX_TOKEN_FILE_BYTES} bytes"
+    if (st.st_uid, st.st_gid) != (mapping.uid, mapping.gid):
+        return "TOKEN_FILE must be owned by container UID/GID 10001 (mapped); run init-account.sh"
+    if stat.S_IMODE(st.st_mode) != 0o400:
+        return "TOKEN_FILE must have mode 0400"
+    return None
+
+
+def upload_dir_problem(host: Host, cfg: AccountConfig, mapping: Mapping) -> Optional[str]:
+    path = cfg["UPLOAD_DIR"]
+    try:
+        _check_no_symlink_ancestors(host, path, "UPLOAD_DIR")
+    except DeployError as exc:
+        return str(exc)
+    return dir_owner_problem(host, path, mapping, "UPLOAD_DIR")
+
+
+def check_token_text(raw: str) -> None:
+    """The bridge's token rules (config.go validateToken); never echoes the token."""
+    token = raw[:-1] if raw.endswith("\n") else raw
+    if len(token) < 32:
+        raise DeployError("TOKEN_FILE: token must be at least 32 characters (openssl rand -hex 32)")
+    if not _TOKEN_RE.fullmatch(token):
+        raise DeployError("TOKEN_FILE: token contains invalid characters")
+    if any(marker in token.lower() for marker in _TOKEN_MARKERS):
+        raise DeployError("TOKEN_FILE: token looks like a placeholder")
+    if len(set(token)) < 8:
+        raise DeployError("TOKEN_FILE: token has too little variety")
+
+
+# --------------------------------------------------------------------------
+# Images
+# --------------------------------------------------------------------------
+
+def image_problems(host: Host, cfg: AccountConfig) -> List[str]:
+    cli = runtime_cli(host, cfg)
+    problems, found = [], {}
+    for key in ("BRIDGE_IMAGE", "MCP_IMAGE"):
+        rc, out = host.run([cli, "image", "inspect", cfg[key]], cfg)
+        if rc != 0:
+            problems.append(f"{key} is not present locally (never pulled or built automatically)")
+            continue
+        data = _json(out, "image inspect")
+        if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+            problems.append(f"{key}: unexpected image inspect output")
+            continue
+        item = data[0]
+        labels = _labels(item.get("Labels") or (item.get("Config") or {}).get("Labels"))
+        image_id = str(item.get("Id") or "")
+        image_id = image_id if image_id.startswith("sha256:") else "sha256:" + image_id
+        found[key] = labels
+        if labels.get("org.opencontainers.image.title") != IMAGE_TITLES[key]:
+            problems.append(f"{key} is not a {IMAGE_TITLES[key]} image")
+        if (item.get("Os"), item.get("Architecture")) != ("linux", "amd64"):
+            problems.append(f"{key} is not built for linux/amd64")
+        kind = labels.get(f"{LABEL}.build-kind")
+        if kind not in ("release", "dev"):
+            problems.append(f"{key} has no build-kind label (not built by build-images.sh)")
+        elif kind == "dev" and cfg["ALLOW_DEV_IMAGES"] != "true":
+            problems.append(f"{key} is a development image (set ALLOW_DEV_IMAGES=true only for local tests)")
+        if labels.get(f"{LABEL}.policy-version") != str(POLICY_VERSION):
+            problems.append(f"{key} has no matching policy-version label ({POLICY_VERSION})")
+        pinned = cfg[f"{key}_ID"]
+        if pinned and pinned != image_id:
+            problems.append(f"{key} does not have the pinned image ID {key}_ID")
+    if len(found) == 2:
+        b, m = found["BRIDGE_IMAGE"], found["MCP_IMAGE"]
+        for label in ("org.opencontainers.image.revision", f"{LABEL}.context-sha256", f"{LABEL}.build-kind"):
+            if not b.get(label) or b.get(label) != m.get(label):
+                problems.append(f"bridge and MCP images do not come from the same source state ({label})")
+        revision = b.get("org.opencontainers.image.revision", "")
+        commit = revision[:-len("-dirty")] if revision.endswith("-dirty") else revision
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            problems.append("image revision label is not a commit id")
+        else:
+            rc, _ = host.run([host.tool("git"), "-C", str(REPO), "merge-base", "--is-ancestor", MIN_REVISION, commit])
+            if rc == 1:
+                problems.append("images are older than the minimum released source state")
+            elif rc != 0:
+                problems.append("image revision cannot be verified against the local repository")
+    return problems
+
+
+# --------------------------------------------------------------------------
+# Containers
+# --------------------------------------------------------------------------
+
+@dataclass
+class Container:
+    id: str
+    service: str
+    project: str
+    state: str
+
+
+def list_containers(host: Host, cfg: AccountConfig, filter_arg: str) -> List[Container]:
+    cli = runtime_cli(host, cfg)
+    if cfg.runtime == "podman":
+        rc, out = host.run([cli, "ps", "-a", "--filter", filter_arg, "--format", "json"], cfg)
+        data = _json(out, "ps") if rc == 0 else None
+    else:
+        rc, out = host.run([cli, "ps", "-a", "--no-trunc", "--filter", filter_arg, "--format", "{{json .}}"], cfg)
+        data = [_json(line, "ps") for line in out.splitlines() if line.strip()] if rc == 0 else None
+    if not isinstance(data, list):
+        raise DeployError("container inventory failed")
+    result = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise DeployError("container inventory: unexpected output")
+        labels = _labels(item.get("Labels"))
+        state = item.get("State")
+        cid = item.get("Id") or item.get("ID")
+        if not isinstance(state, str) or not isinstance(cid, str):
+            raise DeployError("container inventory: unexpected output")
+        result.append(Container(cid, labels.get("com.docker.compose.service", ""),
+                                labels.get("com.docker.compose.project", ""), state.lower()))
+    return result
+
+
+def session_users(host: Host, cfg: AccountConfig) -> List[Container]:
+    """Every container of this engine that mounts the session volume, from any project."""
+    return [c for c in list_containers(host, cfg, f"volume={cfg.volume_name('session')}")
+            if c.state not in INACTIVE_STATES]
+
+
+def container_health(host: Host, cfg: AccountConfig, cid: str) -> str:
+    rc, out = host.run([runtime_cli(host, cfg), "inspect", "--type", "container", cid], cfg)
+    data = _json(out, "inspect") if rc == 0 else None
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise DeployError("bridge container cannot be inspected")
+    state = data[0].get("State") or {}
+    health = state.get("Health") or state.get("Healthcheck") or {}
+    return str(health.get("Status") or "none")
+
+
+# --------------------------------------------------------------------------
+# Checks used by the operations
+# --------------------------------------------------------------------------
+
+@dataclass
+class Context:
+    host: Host
+    paths: Paths
+    cfg: AccountConfig
+
+
+def full_problems(ctx: Context, *, images: bool = True, volumes: bool = True) -> List[str]:
+    host, cfg = ctx.host, ctx.cfg
+    others = load_other_accounts(host, ctx.paths, cfg.account)
+    inv = Inventory(list_networks(host, cfg), list_routes(host), others, load_reserved_networks(host, ctx.paths))
+    problems = network_problems(cfg, inv) + upload_problems(cfg, ctx.paths, others)
+    mapping = id_mapping(host, cfg)
+    for problem in (upload_dir_problem(host, cfg, mapping), token_file_problem(host, cfg, mapping)):
+        if problem:
+            problems.append(problem)
+    if volumes:
+        for kind, vol in list_volumes(host, cfg).items():
+            if vol is None:
+                problems.append(f"volume {cfg.volume_name(kind)} is missing (run init-account.sh)")
+                continue
+            problem = dir_owner_problem(host, vol.mountpoint, mapping, f"volume {vol.name}")
+            if problem:
+                problems.append(problem)
+    if images:
+        problems += image_problems(host, cfg)
+    return problems
+
+
+def require_ok(problems: List[str], what: str) -> None:
+    if problems:
+        for p in problems:
+            eprint(f"error: {p}")
+        raise DeployError(f"{what}: {len(problems)} problem(s); nothing was started or changed")
+
+
+class AccountLock:
+    """Serialises lifecycle operations of one account (wrapper only; see README)."""
+
+    def __init__(self, ctx: Context):
+        run_dir = ctx.paths.run_dir
+        _ensure_private_dir(ctx.host, run_dir)
+        self.path = run_dir / f"{ctx.cfg.account}.lock"
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self.fd)
+            raise DeployError("another lifecycle operation of this account is running") from None
+
+    def release(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self) -> "AccountLock":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+def _ensure_private_dir(host: Host, path: Path) -> None:
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    _check_private_dir(host, str(path), str(path.name) + " directory")
+
+
+# --------------------------------------------------------------------------
+# Compose invocation
+# --------------------------------------------------------------------------
+
+def compose_bin(host: Host) -> str:
+    raw = host.environ.get("WA_DEPLOY_COMPOSE_BIN") or os.path.join(str(host.environ.get("HOME", "")),
+                                                                      DEFAULT_COMPOSE_BIN[2:])
+    if not os.path.isabs(raw):
+        raise DeployError("WA_DEPLOY_COMPOSE_BIN must be an absolute path")
+    try:
+        st = os.stat(raw)
+    except OSError:
+        raise DeployError("Compose client not found (set WA_DEPLOY_COMPOSE_BIN)") from None
+    if not stat.S_ISREG(st.st_mode) or not os.access(raw, os.X_OK) or stat.S_IMODE(st.st_mode) & 0o022:
+        raise DeployError("Compose client must be an executable file not writable by group or others")
+    rc, out = host.run([raw, "version", "--short"])
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)\S*", out.strip()) if rc == 0 else None
+    if not m or tuple(int(x) for x in m.groups()) < COMPOSE_MIN_VERSION:
+        raise DeployError("Compose client is missing or older than %d.%d.%d" % COMPOSE_MIN_VERSION)
+    return raw
+
+
+def engine_endpoint(host: Host, cfg: AccountConfig, need_engine: bool) -> str:
+    if cfg.runtime == "docker":
+        if need_engine:
+            try:
+                st = host.lstat(cfg["DOCKER_ENDPOINT"][len("unix://"):])
+            except FileNotFoundError:
+                st = None
+            if st is None or not stat.S_ISSOCK(st.st_mode):
+                raise DeployError("DOCKER_ENDPOINT is not a Unix socket")
+        return cfg["DOCKER_ENDPOINT"]
+    if host.getuid() == 0:
+        raise DeployError("RUNTIME=podman must be rootless; do not run the wrapper as root")
+    runtime_dir = host.environ.get("XDG_RUNTIME_DIR") or ""
+    if not os.path.isabs(runtime_dir):
+        raise DeployError("XDG_RUNTIME_DIR must be set for rootless podman")
+    sock = os.path.join(runtime_dir, "podman", "podman.sock")
+    if need_engine:
+        try:
+            st = host.lstat(sock)
+        except FileNotFoundError:
+            st = None
+        if st is None or not stat.S_ISSOCK(st.st_mode) or st.st_uid != host.getuid():
+            raise DeployError("the rootless podman socket is not active; start it explicitly with "
+                              "'systemctl --user start podman.socket' (compose.sh never starts it)")
+    return "unix://" + sock
+
+
+def compose_environment(ctx: Context, endpoint: str) -> Dict[str, str]:
+    cfg = ctx.cfg
+    docker_config = ctx.paths.run_dir / "docker-config"
+    _ensure_private_dir(ctx.host, ctx.paths.run_dir)
+    _ensure_private_dir(ctx.host, docker_config)
+    env = {"PATH": TOOL_PATH, "HOME": str(ctx.paths.home), "LANG": "C.UTF-8",
+           "DOCKER_HOST": endpoint, "DOCKER_CONFIG": str(docker_config)}
+    for key in ("BRIDGE_IMAGE", "MCP_IMAGE", "BACKEND_SUBNET", "EGRESS_SUBNET", "BRIDGE_IP", "UPLOAD_DIR",
+                "TOKEN_FILE", "SEND_MODE", "SEND_ALLOWLIST", "CHAT_SYNC_MODE", "CHAT_ALLOWLIST",
+                "ALLOW_MONITOR_WRITE", "MCP_TOOL_GROUPS", "LOG_LEVEL", "LOG_FORMAT"):
+        env[f"WA_{key}"] = cfg[key]
+    env["WA_ACCOUNT_ID"] = cfg.account
+    return env
+
+
+def compose_base(bin_path: str, cfg: AccountConfig) -> List[str]:
+    argv = [bin_path, "--project-name", cfg.project, "--project-directory", str(HERE),
+            "--file", str(COMPOSE_FILE)]
+    if cfg["SECRET_MOUNT"] == "bind":
+        argv += ["--file", str(SECRET_BIND_FILE)]
+    return argv + ["--env-file", os.devnull]
+
+
+OPERATION_ARGS = {
+    "start-bridge": ["up", "--detach", "--no-build", "--pull", "never", "--no-deps", "bridge"],
+    "stop-bridge": ["stop", "bridge"],
+    "run-mcp": ["--profile", "mcp", "run", "--rm", "--no-deps", "--no-TTY", "--pull", "never", "mcp"],
+    "pair": ["--profile", "pairing", "run", "--rm", "--no-deps", "--pull", "never", "bridge-pair"],
+}
+
+
+def redact(resolved: dict) -> dict:
+    for service in (resolved.get("services") or {}).values():
+        env = service.get("environment") or {}
+        for key in ("WHATSAPP_SEND_ALLOWLIST", "WHATSAPP_CHAT_ALLOWLIST"):
+            if env.get(key):
+                env[key] = "<redacted>"
+    return resolved
+
+
+def run_compose(ctx: Context, operation: str) -> int:
+    if operation not in OPERATIONS:
+        raise UsageError(f"operation not allowed: {operation}")
+    host, cfg = ctx.host, ctx.cfg
+    bin_path = compose_bin(host)
+    endpoint = engine_endpoint(host, cfg, operation in ENGINE_OPERATIONS)
+    env = compose_environment(ctx, endpoint)
+    base = compose_base(bin_path, cfg)
+    capture = lambda args: host.run(base + args, env=env, timeout=120)  # noqa: E731
+
+    if operation == "config":
+        rc, out = capture(["--profile", "mcp", "--profile", "pairing", "config", "--format", "json"])
+        if rc != 0:
+            raise DeployError("compose config failed")
+        print(json.dumps(redact(_json(out, "compose config")), indent=2, sort_keys=True))
+        return 0
+
+    if operation == "validate":
+        problems = full_problems(ctx)
+        rc, _ = capture(["--profile", "mcp", "--profile", "pairing", "config", "--quiet"])
+        if rc != 0:
+            problems.append("compose config failed")
+        require_ok(problems, "validate")
+        eprint(f"ok: account {cfg.account} passed all preflight checks")
+        return 0
+
+    if operation == "status":
+        for c in list_containers(host, cfg, f"label=com.docker.compose.project={cfg.project}"):
+            health = container_health(host, cfg, c.id) if c.service == "bridge" else "-"
+            print(f"{c.service or '?'}\t{c.state}\t{health}")
+        return 0
+
+    lock = AccountLock(ctx) if operation in ("start-bridge", "stop-bridge", "pair") else None
+    try:
+        _check_before_start(ctx, operation)
+    except BaseException:
+        if lock:
+            lock.release()
+        raise
+    # The lock fd is inherited, so Compose holds it until it ends (pair: the
+    # whole interactive session).
+    host.exec(base + OPERATION_ARGS[operation], env, keep_fds=[lock.fd] if lock else [])
+    return 0  # not reached with the real host
+
+
+def _check_before_start(ctx: Context, operation: str) -> None:
+    host, cfg = ctx.host, ctx.cfg
+    if operation == "start-bridge":
+        require_ok(full_problems(ctx), "start-bridge")
+        others = [c for c in session_users(host, cfg) if (c.project, c.service) != (cfg.project, "bridge")]
+        if others:
+            raise DeployError("the session volume is in use by another container (pairing?); not started")
+    elif operation == "pair":
+        if not host.isatty():
+            raise DeployError("pair needs an interactive terminal")
+        require_ok(full_problems(ctx), "pair")
+        if session_users(host, cfg):
+            raise DeployError("the session volume is in use (is the bridge running? stop it first); "
+                              "two processes must never open the same session")
+    elif operation == "run-mcp":
+        require_ok(full_problems(ctx), "run-mcp")
+        bridges = [c for c in list_containers(host, cfg, f"label=com.docker.compose.project={cfg.project}")
+                   if c.service == "bridge" and c.state == "running"]
+        if len(bridges) != 1 or container_health(host, cfg, bridges[0].id) != "healthy":
+            raise DeployError("the bridge is not running and healthy; the MCP server is not started "
+                              "(start-bridge does not pair; see status)")
+
+
+# --------------------------------------------------------------------------
+# Account initialisation
+# --------------------------------------------------------------------------
+
+_UNSHARE_SET_OWNER = (
+    "import os, stat, sys\n"
+    "path, kind, mode, dev, ino = sys.argv[1], sys.argv[2], int(sys.argv[3], 8), int(sys.argv[4]), int(sys.argv[5])\n"
+    "flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | (os.O_DIRECTORY if kind == 'dir' else 0)\n"
+    "fd = os.open(path, flags)\n"
+    "st = os.fstat(fd)\n"
+    "ok = (st.st_dev, st.st_ino) == (dev, ino) and (stat.S_ISDIR(st.st_mode) if kind == 'dir' else\n"
+    "      stat.S_ISREG(st.st_mode) and st.st_nlink == 1)\n"
+    "if not ok:\n"
+    "    sys.exit(3)\n"
+    "os.fchown(fd, %d, %d)\n"
+    "os.fchmod(fd, mode)\n" % (CONTAINER_UID, CONTAINER_GID)
+)
+
+
+def set_owner_in_namespace(host: Host, cfg: AccountConfig, path: str, kind: str, mode: int) -> None:
+    """chown to container 10001 inside the rootless user namespace, without following symlinks
+    and only for exactly the inode that was checked before."""
+    st = host.lstat(path)
+    rc, _ = host.run([runtime_cli(host, cfg), "unshare", "/usr/bin/python3", "-I", "-c", _UNSHARE_SET_OWNER,
+                      path, kind, "%o" % mode, str(st.st_dev), str(st.st_ino)], cfg)
+    if rc != 0:
+        raise DeployError(f"ownership of {kind} could not be set")
+
+
+@dataclass
+class Step:
+    description: str
+    action: Callable[[], None]
+
+
+def plan_init(ctx: Context) -> Tuple[List[Step], List[str]]:
+    """Check everything first; return the steps for missing resources and the problems."""
+    host, cfg = ctx.host, ctx.cfg
+    others = load_other_accounts(host, ctx.paths, cfg.account)
+    inv = Inventory(list_networks(host, cfg), list_routes(host), others, load_reserved_networks(host, ctx.paths))
+    problems = network_problems(cfg, inv) + upload_problems(cfg, ctx.paths, others)
+    mapping = id_mapping(host, cfg)
+    steps: List[Step] = []
+
+    # Upload directory: created only if missing, never changed if present
+    upload = cfg["UPLOAD_DIR"]
+    try:
+        _check_no_symlink_ancestors(host, upload, "UPLOAD_DIR")
+        host.lstat(upload)
+        problem = dir_owner_problem(host, upload, mapping, "UPLOAD_DIR")
+        if problem:
+            problems.append(problem + " (existing directories are never changed)")
+    except FileNotFoundError:
+        try:
+            _check_private_dir(host, os.path.dirname(upload), "parent of UPLOAD_DIR")
+        except DeployError as exc:
+            problems.append(str(exc))
+
+        def make_upload() -> None:
+            os.mkdir(upload, 0o700)
+            set_owner_in_namespace(host, cfg, upload, "dir", 0o700)
+        steps.append(Step("create UPLOAD_DIR (0700, container UID/GID 10001)", make_upload))
+    except DeployError as exc:
+        problems.append(str(exc))
+
+    # Token file: provided by the operator; only its owner and mode are set
+    token_problem = token_file_problem(host, cfg, mapping)
+    if token_problem:
+        token = cfg["TOKEN_FILE"]
+        try:
+            raw = read_private_file(host, Path(token), "TOKEN_FILE", MAX_TOKEN_FILE_BYTES)
+            check_token_text(raw)
+            del raw
+            steps.append(Step("set TOKEN_FILE to container UID/GID 10001, mode 0400",
+                              lambda: set_owner_in_namespace(host, cfg, token, "file", 0o400)))
+        except DeployError as exc:
+            problems.append(f"{token_problem}; cannot provision it: {exc}")
+
+    # Volumes: created only if missing; existing ones are verified, never changed
+    for kind, vol in list_volumes(host, cfg).items():
+        if vol is not None:
+            problem = dir_owner_problem(host, vol.mountpoint, mapping, f"volume {vol.name}")
+            if problem:
+                problems.append(problem + " (existing volumes are never changed)")
+            continue
+        steps.append(Step(f"create volume {cfg.volume_name(kind)} (0700, container UID/GID 10001)",
+                          lambda kind=kind: create_volume(ctx, kind)))
+    return steps, problems
+
+
+def create_volume(ctx: Context, kind: str) -> None:
+    host, cfg = ctx.host, ctx.cfg
+    name = cfg.volume_name(kind)
+    rc, _ = host.run([runtime_cli(host, cfg), "volume", "create",
+                      "--label", f"{LABEL}.account={cfg.account}", "--label", f"{LABEL}.volume={kind}",
+                      "--label", f"{LABEL}.managed-by=init-account", name], cfg)
+    if rc != 0:
+        raise DeployError(f"volume {name} could not be created (it is never overwritten)")
+    vol = list_volumes(host, cfg)[kind]
+    if vol is None:
+        raise DeployError(f"volume {name} is missing after creation")
+    st = host.lstat(vol.mountpoint)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != host.getuid() \
+            or host.listdir(vol.mountpoint):
+        raise DeployError(f"new volume {name} is not an empty directory of container root; not changed")
+    set_owner_in_namespace(host, cfg, vol.mountpoint, "dir", 0o700)
+
+
+DOCKER_ADMIN_STEPS = """\
+RUNTIME=docker: init-account.sh makes no changes. An administrator provisions
+the account once (as root, outside the regular non-root operation):
+  docker volume create --label {L}.account={a} --label {L}.volume=<kind> \\
+         --label {L}.managed-by=init-account wa-{a}-<kind>   # session, messages, downloads
+  chown 10001:10001 <mountpoint of each new, empty volume>; chmod 0700 <mountpoint>
+  install -d -o 10001 -g 10001 -m 0700 <UPLOAD_DIR>
+  chown 10001:10001 <TOKEN_FILE>; chmod 0400 <TOKEN_FILE>
+Then run: deploy/compose.sh {a} validate
+"""
+
+
+def run_init(ctx: Context, plan_only: bool) -> int:
+    with AccountLock(ctx):
+        return _run_init_locked(ctx, plan_only)
+
+
+def _run_init_locked(ctx: Context, plan_only: bool) -> int:
+    cfg = ctx.cfg
+    if cfg.runtime == "docker":
+        print(DOCKER_ADMIN_STEPS.format(L=LABEL, a=cfg.account), end="")
+        return 0
+    steps, problems = plan_init(ctx)
+    require_ok(problems, "init")
+    if not steps:
+        print(f"account {cfg.account}: already initialised, nothing to do")
+    for step in steps:
+        print(("plan: " if plan_only else "do:   ") + step.description)
+    if plan_only:
+        print("plan only: no changes made")
+        return 0
+    done = []
+    for step in steps:
+        try:
+            step.action()
+        except Exception as exc:
+            eprint(f"error: {step.description}: {exc if isinstance(exc, DeployError) else type(exc).__name__}")
+            eprint("completed steps (left in place, nothing is removed automatically):")
+            for d in done:
+                eprint(f"  {d}")
+            eprint("partially created resources may remain; see README (Account initialisation)")
+            return 1
+        done.append(step.description)
+    mapping = id_mapping(ctx.host, cfg)
+    final = [p for p in (upload_dir_problem(ctx.host, cfg, mapping), token_file_problem(ctx.host, cfg, mapping)) if p]
+    for kind, vol in list_volumes(ctx.host, cfg).items():
+        problem = "volume missing" if vol is None else dir_owner_problem(ctx.host, vol.mountpoint, mapping, vol.name)
+        if problem:
+            final.append(problem)
+    require_ok(final, "init final check")
+    print(f"account {cfg.account}: initialised and verified")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Entry point
+# --------------------------------------------------------------------------
+
+USAGE = "usage: preflight.py compose <account> <operation> | preflight.py init <account> [--plan]"
+
+
+def main(argv: Sequence[str], host: Optional[Host] = None) -> int:
+    host = host or Host()
+    try:
+        if len(argv) == 3 and argv[0] == "compose":
+            account, operation = argv[1], argv[2]
+            check_account_id(account)
+            if operation not in OPERATIONS:
+                raise UsageError(f"operation not allowed: {operation} (allowed: {', '.join(OPERATIONS)})")
+            paths = resolve_paths(host)
+            return run_compose(Context(host, paths, load_account(host, paths, account)), operation)
+        if len(argv) in (2, 3) and argv[0] == "init" and (len(argv) == 2 or argv[2] == "--plan"):
+            check_account_id(argv[1])
+            paths = resolve_paths(host)
+            return run_init(Context(host, paths, load_account(host, paths, argv[1])), len(argv) == 3)
+        raise UsageError(USAGE)
+    except DeployError as exc:
+        eprint(f"error: {exc}")
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

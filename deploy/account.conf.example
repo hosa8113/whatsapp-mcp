@@ -1,0 +1,43 @@
+# Synthetic example of one account file (all values are placeholders).
+# Copy to ${XDG_CONFIG_HOME:-~/.config}/whatsapp-mcp-deploy/accounts/<account>.conf
+# (directories 0700, file 0600, owned by you). Format: KEY=VALUE per line,
+# no spaces, quotes, $ or other shell syntax; the file is never sourced.
+# Unknown or duplicate keys are rejected. See README, "Compose deployment".
+
+# Must equal the file name without .conf
+ACCOUNT_ID=account-a
+# podman (local, rootless) or docker (production; DOCKER_ENDPOINT required)
+RUNTIME=podman
+#DOCKER_ENDPOINT=unix:///var/run/docker.sock
+
+# Both images from the same release build (deploy/build-images.sh); never latest.
+BRIDGE_IMAGE=localhost/whatsapp-bridge:0123456789ab
+MCP_IMAGE=localhost/whatsapp-mcp-server:0123456789ab
+# Recommended for production: pin the verified image IDs
+#BRIDGE_IMAGE_ID=sha256:<64 hex digits>
+#MCP_IMAGE_ID=sha256:<64 hex digits>
+ALLOW_DEV_IMAGES=false
+
+# One /28 per network and account, RFC 1918 only, not used anywhere else.
+# The gateway is the first host (.1); the bridge must not use it.
+BACKEND_SUBNET=172.31.250.0/28
+BRIDGE_IP=172.31.250.2
+EGRESS_SUBNET=172.31.251.0/28
+
+# Dedicated per-account directory (created by init-account.sh if missing)
+UPLOAD_DIR=/srv/whatsapp-mcp/account-a/uploads
+# Token file you create yourself (umask 077; openssl rand -hex 32 > file);
+# init-account.sh then sets it to container UID/GID 10001, mode 0400.
+TOKEN_FILE=/srv/whatsapp-mcp/account-a/secrets/bridge_token
+# compose-secret (default) or bind (read-only bind mount, compose.secret-bind.yaml)
+SECRET_MOUNT=compose-secret
+
+# Deny by default
+SEND_MODE=none
+#SEND_ALLOWLIST=10000000001,120000000000000001@g.us
+CHAT_SYNC_MODE=none
+#CHAT_ALLOWLIST=10000000001@s.whatsapp.net
+ALLOW_MONITOR_WRITE=false
+MCP_TOOL_GROUPS=
+LOG_LEVEL=INFO
+LOG_FORMAT=json

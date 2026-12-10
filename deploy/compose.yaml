@@ -1,0 +1,230 @@
+# One WhatsApp account = one Compose project (wa-<account>). Use it only
+# through deploy/compose.sh: the wrapper validates the account configuration
+# (deploy/preflight.py) and passes exactly the WA_* variables below with a
+# clean environment. Values are never taken from a .env file.
+#
+# Services:
+#   bridge       regular bridge; backend (fixed IP) + egress; started by
+#                "compose.sh <account> start-bridge"
+#   mcp          MCP server over stdio, one-off container per client;
+#                backend only, dynamic IP; profile "mcp"
+#   bridge-pair  interactive QR pairing; egress only; profile "pairing"
+#
+# No build:, no published ports, no host networking, no container_name.
+# Volumes are external and created only by deploy/init-account.sh.
+
+name: wa-${WA_ACCOUNT_ID:?}
+
+x-hardening: &hardening
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  init: true
+  privileged: false
+  pull_policy: never
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-bridge-limits: &bridge-limits
+  cpus: 1.0
+  mem_limit: 384m
+  memswap_limit: 384m
+  pids_limit: 128
+  ulimits:
+    nofile: {soft: 1024, hard: 1024}
+
+x-token-secret: &token-secret
+  - source: bridge_token
+    target: bridge_token
+    uid: "10001"
+    gid: "10001"
+    mode: 0400
+
+x-bridge-volumes: &bridge-volumes
+  - type: volume
+    source: session
+    target: /data/session
+  - type: volume
+    source: messages
+    target: /data/messages
+  - type: volume
+    source: downloads
+    target: /data/media/downloads
+  - type: bind
+    source: ${WA_UPLOAD_DIR:?}
+    target: /data/media/uploads
+    bind:
+      create_host_path: false
+
+services:
+  bridge:
+    <<: [*hardening, *bridge-limits]
+    image: ${WA_BRIDGE_IMAGE:?}
+    labels:
+      ch.klf.whatsapp-mcp.account: ${WA_ACCOUNT_ID:?}
+      ch.klf.whatsapp-mcp.role: bridge
+    tmpfs:
+      - /tmp:rw,nodev,nosuid,noexec,size=16m,mode=1777
+    environment:
+      WHATSAPP_BRIDGE_HOST: ${WA_BRIDGE_IP:?}
+      WHATSAPP_BRIDGE_PORT: "8080"
+      WHATSAPP_BRIDGE_TOKEN_FILE: /run/secrets/bridge_token
+      WHATSAPP_STORE_DIR: /data/session
+      WHATSAPP_MESSAGES_DIR: /data/messages
+      WHATSAPP_MEDIA_DOWNLOAD_DIR: /data/media/downloads
+      WHATSAPP_MEDIA_UPLOAD_DIR: /data/media/uploads
+      WHATSAPP_SEND_MODE: ${WA_SEND_MODE:?}
+      WHATSAPP_SEND_ALLOWLIST: ${WA_SEND_ALLOWLIST?}
+      WHATSAPP_CHAT_SYNC_MODE: ${WA_CHAT_SYNC_MODE:?}
+      WHATSAPP_CHAT_ALLOWLIST: ${WA_CHAT_ALLOWLIST?}
+      WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE: ${WA_ALLOW_MONITOR_WRITE:?}
+      WHATSAPP_LOG_LEVEL: ${WA_LOG_LEVEL:?}
+      WHATSAPP_LOG_FORMAT: ${WA_LOG_FORMAT:?}
+    secrets: *token-secret
+    volumes: *bridge-volumes
+    networks:
+      backend:
+        ipv4_address: ${WA_BRIDGE_IP:?}
+      egress: {}
+    # Same check as the image HEALTHCHECK. An unhealthy state never restarts
+    # the container; only an exit of the bridge process does.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/whatsapp-client", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging: *logging
+
+  mcp:
+    <<: *hardening
+    image: ${WA_MCP_IMAGE:?}
+    profiles: [mcp]
+    labels:
+      ch.klf.whatsapp-mcp.account: ${WA_ACCOUNT_ID:?}
+      ch.klf.whatsapp-mcp.role: mcp
+    stdin_open: true
+    tty: false
+    tmpfs:
+      - /tmp:rw,nodev,nosuid,noexec,size=64m,mode=1777
+    environment:
+      WHATSAPP_BRIDGE_URL: http://${WA_BRIDGE_IP:?}:8080
+      WHATSAPP_BRIDGE_INTERNAL_HTTP: ${WA_BRIDGE_IP:?}:8080
+      WHATSAPP_BRIDGE_TOKEN_FILE: /run/secrets/bridge_token
+      WHATSAPP_MESSAGES_DB: /data/messages/messages.db
+      WHATSAPP_MEDIA_UPLOAD_DIR: /data/media/uploads
+      WHATSAPP_CHAT_SYNC_MODE: ${WA_CHAT_SYNC_MODE:?}
+      WHATSAPP_CHAT_ALLOWLIST: ${WA_CHAT_ALLOWLIST?}
+      WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE: ${WA_ALLOW_MONITOR_WRITE:?}
+      WHATSAPP_MCP_TOOL_GROUPS: ${WA_MCP_TOOL_GROUPS?}
+      WHATSAPP_LOG_LEVEL: ${WA_LOG_LEVEL:?}
+      WHATSAPP_LOG_FORMAT: ${WA_LOG_FORMAT:?}
+    secrets: *token-secret
+    volumes:
+      - type: volume
+        source: messages
+        target: /data/messages
+        read_only: true
+      # Writable: send_audio_message writes its temporary .ogg file here.
+      - type: bind
+        source: ${WA_UPLOAD_DIR:?}
+        target: /data/media/uploads
+        bind:
+          create_host_path: false
+    networks:
+      backend: {}
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    restart: "no"
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 64
+    ulimits:
+      nofile: {soft: 1024, hard: 1024}
+    logging: *logging
+
+  bridge-pair:
+    <<: [*hardening, *bridge-limits]
+    image: ${WA_BRIDGE_IMAGE:?}
+    profiles: [pairing]
+    labels:
+      ch.klf.whatsapp-mcp.account: ${WA_ACCOUNT_ID:?}
+      ch.klf.whatsapp-mcp.role: bridge-pair
+    stdin_open: true
+    tty: true
+    tmpfs:
+      - /tmp:rw,nodev,nosuid,noexec,size=16m,mode=1777
+    # Pairing only: nothing is sent or stored, the REST API stays on the
+    # container's loopback, and the QR code is never written to a log.
+    environment:
+      WHATSAPP_BRIDGE_HOST: 127.0.0.1
+      WHATSAPP_BRIDGE_PORT: "8080"
+      WHATSAPP_BRIDGE_TOKEN_FILE: /run/secrets/bridge_token
+      WHATSAPP_STORE_DIR: /data/session
+      WHATSAPP_MESSAGES_DIR: /data/messages
+      WHATSAPP_MEDIA_DOWNLOAD_DIR: /data/media/downloads
+      WHATSAPP_MEDIA_UPLOAD_DIR: /data/media/uploads
+      WHATSAPP_SEND_MODE: none
+      WHATSAPP_CHAT_SYNC_MODE: none
+      WHATSAPP_LOG_LEVEL: ${WA_LOG_LEVEL:?}
+      WHATSAPP_LOG_FORMAT: ${WA_LOG_FORMAT:?}
+    secrets: *token-secret
+    volumes: *bridge-volumes
+    networks:
+      egress: {}
+    healthcheck:
+      disable: true
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: "no"
+    logging:
+      driver: none
+
+networks:
+  backend:
+    name: wa-${WA_ACCOUNT_ID:?}-backend
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    labels:
+      ch.klf.whatsapp-mcp.account: ${WA_ACCOUNT_ID:?}
+      ch.klf.whatsapp-mcp.network: backend
+    ipam:
+      driver: default
+      config:
+        - subnet: ${WA_BACKEND_SUBNET:?}
+  egress:
+    name: wa-${WA_ACCOUNT_ID:?}-egress
+    driver: bridge
+    enable_ipv6: false
+    labels:
+      ch.klf.whatsapp-mcp.account: ${WA_ACCOUNT_ID:?}
+      ch.klf.whatsapp-mcp.network: egress
+    ipam:
+      driver: default
+      config:
+        - subnet: ${WA_EGRESS_SUBNET:?}
+
+volumes:
+  session:
+    external: true
+    name: wa-${WA_ACCOUNT_ID:?}-session
+  messages:
+    external: true
+    name: wa-${WA_ACCOUNT_ID:?}-messages
+  downloads:
+    external: true
+    name: wa-${WA_ACCOUNT_ID:?}-downloads
+
+secrets:
+  bridge_token:
+    file: ${WA_TOKEN_FILE:?}

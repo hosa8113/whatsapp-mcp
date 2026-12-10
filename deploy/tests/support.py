@@ -1,0 +1,239 @@
+"""Synthetic host for deployment tests: no container engine, no real network change.
+
+FakeHost answers the runtime, ip, git and Compose commands from in-memory
+state, records every command and simulates the rootless UID mapping: files
+"chowned" inside the user namespace get an owner override instead of a real
+chown. Everything lives in a private temporary directory.
+"""
+
+import json
+import os
+import secrets
+import shutil
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+import preflight
+
+MAPPED_UID = 210000  # synthetic host UID of container UID 10001
+MAPPED_GID = 210000
+REVISION = "1" * 40
+CONTEXT = "c" * 64
+TOKEN = secrets.token_hex(32)
+
+BASE_CONFIG = {
+    "ACCOUNT_ID": "account-a",
+    "RUNTIME": "podman",
+    "BRIDGE_IMAGE": "localhost/whatsapp-bridge:111111111111",
+    "MCP_IMAGE": "localhost/whatsapp-mcp-server:111111111111",
+    "BACKEND_SUBNET": "172.31.250.0/28",
+    "BRIDGE_IP": "172.31.250.2",
+    "EGRESS_SUBNET": "172.31.251.0/28",
+    "SEND_MODE": "none",
+    "CHAT_SYNC_MODE": "none",
+    "LOG_FORMAT": "json",
+}
+
+
+def config_text(values):
+    return "".join(f"{k}={v}\n" for k, v in values.items())
+
+
+def image(title, **labels):
+    base = {"org.opencontainers.image.title": title, "org.opencontainers.image.revision": REVISION,
+            "ch.klf.whatsapp-mcp.build-kind": "release", "ch.klf.whatsapp-mcp.context-sha256": CONTEXT,
+            "ch.klf.whatsapp-mcp.policy-version": "2"}
+    base.update(labels)
+    return {"Id": secrets.token_hex(32), "Os": "linux", "Architecture": "amd64",
+            "Labels": {k: v for k, v in base.items() if v is not None}}
+
+
+class FakeHost(preflight.Host):
+    def __init__(self, root: Path, environ: dict):
+        super().__init__(environ)
+        self.root = root
+        self.calls = []
+        self.envs = []
+        self.execs = []
+        self.owner = {}  # path -> (uid, gid, perm)
+        self.tty = True
+        self.uid_map = f"0 {os.getuid()} 1\n1 200000 65536\n"
+        self.gid_map = f"0 {os.getgid()} 1\n1 200000 65536\n"
+        self.networks = []          # podman network inspect items
+        self.routes = [{"dst": "default", "dev": "eth0"}, {"dst": "192.0.2.0/24", "dev": "eth0"}]
+        self.volumes = {}           # name -> inspect item
+        self.images = {}            # ref -> inspect item
+        self.containers = {}        # filter -> ps items
+        self.health = {}            # id -> status
+        self.git_rc = 0
+        self.fail = set()           # command keys that fail
+        self.compose_rc = 0
+
+    # filesystem with owner overrides
+    def lstat(self, path):
+        st = os.lstat(path)
+        override = self.owner.get(os.path.normpath(str(path)))
+        if override is None:
+            return st
+        uid, gid, perm = override
+        return os.stat_result((stat.S_IFMT(st.st_mode) | perm, st.st_ino, st.st_dev, st.st_nlink, uid, gid,
+                               st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+
+    def tool(self, name):
+        return f"/fake/bin/{name}"
+
+    def isatty(self):
+        return self.tty
+
+    def exec(self, argv, env, keep_fds=()):
+        self.execs.append((list(argv), dict(env), list(keep_fds)))
+        for fd in keep_fds:  # the real exec hands them to Compose, which ends later
+            os.close(fd)
+
+    def _key(self, argv):
+        return " ".join(argv[1:3])
+
+    def run(self, argv, cfg=None, timeout=60, env=None):
+        argv = list(argv)
+        self.calls.append(argv)
+        self.envs.append(env)
+        name = os.path.basename(argv[0])
+        if self._key(argv) in self.fail or name in self.fail:
+            return 1, ""
+        if name == "ip":
+            return 0, json.dumps(self.routes)
+        if name == "git":
+            return self.git_rc, ""
+        if name in ("podman", "docker"):
+            return self._runtime(argv[1:])
+        return self._compose(argv)
+
+    def _runtime(self, args):
+        if args[:2] == ["unshare", "cat"]:
+            return 0, self.uid_map if args[2].endswith("uid_map") else self.gid_map
+        if args[:2] == ["unshare", "/usr/bin/python3"]:
+            path, kind, mode, dev, ino = args[5:10]
+            st = os.lstat(path)
+            if (st.st_dev, st.st_ino) != (int(dev), int(ino)) or stat.S_ISLNK(st.st_mode):
+                return 3, ""
+            self.owner[os.path.normpath(path)] = (MAPPED_UID, MAPPED_GID, int(mode, 8))
+            return 0, ""
+        if args[:2] == ["network", "ls"]:
+            return 0, "".join(n["name"] + "\n" for n in self.networks)
+        if args[:2] == ["network", "inspect"]:
+            return 0, json.dumps([n for n in self.networks if n["name"] in args[2:]])
+        if args[:2] == ["volume", "ls"]:
+            return 0, "".join(n + "\n" for n in self.volumes)
+        if args[:2] == ["volume", "inspect"]:
+            return (0, json.dumps([self.volumes[args[2]]])) if args[2] in self.volumes else (1, "")
+        if args[:2] == ["volume", "create"]:
+            name = args[-1]
+            if name in self.volumes:
+                return 1, ""
+            labels = dict(a.split("=", 1) for a in args[3:-1:2])
+            self.add_volume(name, labels, owned=False)
+            return 0, ""
+        if args[:2] == ["image", "inspect"]:
+            return (0, json.dumps([self.images[args[2]]])) if args[2] in self.images else (1, "")
+        if args[0] == "ps":
+            return 0, json.dumps(self.containers.get(args[args.index("--filter") + 1], []))
+        if args[0] == "inspect":
+            cid = args[-1]
+            return 0, json.dumps([{"State": {"Health": {"Status": self.health.get(cid, "starting")}}}])
+        raise AssertionError(f"unexpected runtime command: {args[:3]}")
+
+    def _compose(self, argv):
+        if argv[1:] == ["version", "--short"]:
+            return 0, "5.8.1\n"
+        return self.compose_rc, json.dumps({"services": {"bridge": {"environment": {
+            "WHATSAPP_SEND_ALLOWLIST": "10000000001", "WHATSAPP_CHAT_ALLOWLIST": "10000000001@s.whatsapp.net"}}}})
+
+    def add_volume(self, name, labels, owned=True):
+        mountpoint = self.root / "volumes" / name / "_data"
+        mountpoint.mkdir(parents=True, mode=0o755)
+        self.volumes[name] = {"Name": name, "Labels": labels, "Mountpoint": str(mountpoint)}
+        if owned:
+            self.owner[str(mountpoint)] = (MAPPED_UID, MAPPED_GID, 0o700)
+        return mountpoint
+
+    def commands(self):
+        return [" ".join(os.path.basename(c[0]) if i == 0 else c[i] for i in range(min(len(c), 3))) for c in self.calls]
+
+
+class DeployTestCase(unittest.TestCase):
+    """A private synthetic deployment: config dir, upload dir, token file, fake host."""
+
+    account = "account-a"
+
+    def setUp(self):
+        old = os.umask(0o077)
+        self.addCleanup(os.umask, old)
+        self.root = Path(tempfile.mkdtemp(prefix="wa-deploy-test-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.home = self.root / "home"
+        self.config_dir = self.root / "config"
+        self.data = self.root / "data" / self.account
+        for d in (self.home, self.config_dir / "accounts", self.data / "secrets"):
+            d.mkdir(parents=True, mode=0o700)
+        self.compose_bin = self.root / "bin" / "docker-compose"
+        self.compose_bin.parent.mkdir(mode=0o700)
+        self.compose_bin.write_text("#!/bin/sh\nexit 0\n")
+        self.compose_bin.chmod(0o700)
+        runtime_dir = self.root / "xdg-run"
+        (runtime_dir / "podman").mkdir(parents=True, mode=0o700)
+        self.environ = {"HOME": str(self.home), "WA_DEPLOY_CONFIG_DIR": str(self.config_dir),
+                        "WA_DEPLOY_COMPOSE_BIN": str(self.compose_bin), "XDG_RUNTIME_DIR": str(runtime_dir)}
+        self.host = FakeHost(self.root, self.environ)
+        self.socket_path = runtime_dir / "podman" / "podman.sock"
+        self.values = dict(BASE_CONFIG, UPLOAD_DIR=str(self.data / "uploads"),
+                           TOKEN_FILE=str(self.data / "secrets" / "bridge_token"))
+        self.write_config()
+        self.token = self.data / "secrets" / "bridge_token"
+        self.token.write_text(TOKEN + "\n")
+        self.token.chmod(0o600)
+
+    def write_config(self, values=None, account=None):
+        path = self.config_dir / "accounts" / f"{account or self.account}.conf"
+        path.write_text(config_text(values or self.values))
+        path.chmod(0o600)
+        return path
+
+    def paths(self):
+        return preflight.resolve_paths(self.host)
+
+    def ctx(self):
+        paths = self.paths()
+        return preflight.Context(self.host, paths, preflight.load_account(self.host, paths, self.account))
+
+    def provision(self):
+        """State after a successful init: volumes, upload dir and token owned by container 10001."""
+        upload = self.data / "uploads"
+        upload.mkdir(mode=0o700)
+        self.host.owner[str(upload)] = (MAPPED_UID, MAPPED_GID, 0o700)
+        self.host.owner[str(self.token)] = (MAPPED_UID, MAPPED_GID, 0o400)
+        for kind in preflight.VOLUME_KINDS:
+            self.host.add_volume(f"wa-{self.account}-{kind}", {
+                "ch.klf.whatsapp-mcp.account": self.account, "ch.klf.whatsapp-mcp.volume": kind,
+                "ch.klf.whatsapp-mcp.managed-by": "init-account"})
+        self.host.images = {self.values["BRIDGE_IMAGE"]: image("whatsapp-bridge"),
+                            self.values["MCP_IMAGE"]: image("whatsapp-mcp-server")}
+
+    def own_network(self, kind, **changes):
+        net = {"name": f"wa-{self.account}-{kind}", "internal": kind == "backend",
+               "subnets": [{"subnet": self.values["BACKEND_SUBNET" if kind == "backend" else "EGRESS_SUBNET"]}],
+               "labels": {"com.docker.compose.project": f"wa-{self.account}",
+                          "ch.klf.whatsapp-mcp.account": self.account, "ch.klf.whatsapp-mcp.network": kind}}
+        net.update(changes)
+        return net
+
+    def fake_socket(self):
+        import socket
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(str(self.socket_path))
+        self.addCleanup(s.close)
+
+    def destructive_calls(self):
+        bad = ("rm", "rmi", "prune", "down", "kill", "remove", "reset", "push", "pull", "build")
+        return [c for c in self.host.calls if any(part in bad for part in c[1:4])]
