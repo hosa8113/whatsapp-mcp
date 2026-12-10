@@ -36,7 +36,7 @@ This fork will receive improvements over time. Planned and candidate items are t
 
 ### Container architecture (planned, decided)
 
-Docker support is being prepared; no Dockerfile or Compose file exists yet. These decisions are binding for that work:
+Docker support is being prepared: the images exist (see [Container images](#container-images)), a Compose file does not yet. These decisions are binding for that work:
 
 | # | Decision |
 |---|---|
@@ -232,6 +232,35 @@ go version whatsapp-client   # must print go1.26.11 (or newer)
 ```
 
 Adjust the path to where Go 1.26.11 or newer is installed. Run `go vet`, `go test` and `govulncheck` with the same toolchain (put its `bin` directory first in `PATH`, because `govulncheck` uses the `go` command found there).
+
+### Container images
+
+Two images are built from the same source state with `deploy/build-images.sh` (context: the repository root, filtered by the allowlist in `.dockerignore`). There is no Compose file and no deployment guide yet (stage 07.4); the images are not published.
+
+| Image | Build stage | Runtime base | Contents |
+|---|---|---|---|
+| `whatsapp-bridge` (`deploy/Dockerfile.bridge`) | `docker.io/library/golang:1.26.11-trixie` (CGO, `-trimpath -buildvcs=false -ldflags "-s -w"`, `go mod verify`) | `gcr.io/distroless/base-debian13:nonroot` | only `/usr/local/bin/whatsapp-client` (needs `libc.so.6` only); no shell, no package manager |
+| `whatsapp-mcp-server` (`deploy/Dockerfile.mcp`) | `docker.io/library/python:3.11.18-slim-trixie` + `ghcr.io/astral-sh/uv:0.13.13`, `uv sync --locked --no-dev --no-install-project` | same Python image + Debian `ffmpeg` (`--no-install-recommends`) | `/app/.venv` and the 10 server modules; tests only in the separate `test` target |
+
+All base images are pinned to multi-arch index digests in the Dockerfiles; `--platform` selects `linux/amd64` (arm64 follows with CI, stage 11).
+
+- **Non-root:** both run as `10001:10001` (numeric `USER`). Application files are owned by root and not writable; the bridge image contains no file owned by UID 10001, the MCP image no setuid/setgid program. Both work with a read-only root filesystem: the bridge writes only to the mounted runtime directories, the MCP server only to `/tmp` (Docker: `--tmpfs /tmp`; Podman adds one with `--read-only`).
+- **Defaults (deny by default):** bridge `WHATSAPP_STORE_DIR=/data/session`, `WHATSAPP_MESSAGES_DIR=/data/messages`, `WHATSAPP_MEDIA_UPLOAD_DIR=/data/media/uploads`, `WHATSAPP_MEDIA_DOWNLOAD_DIR=/data/media/downloads`, `WHATSAPP_BRIDGE_TOKEN_FILE=/run/secrets/bridge_token`, `WHATSAPP_SEND_MODE=none`, `WHATSAPP_CHAT_SYNC_MODE=none`, loopback bind. MCP server `WHATSAPP_MESSAGES_DB=/data/messages/messages.db`, `WHATSAPP_MEDIA_UPLOAD_DIR=/data/media/uploads`, `WHATSAPP_BRIDGE_TOKEN_FILE=/run/secrets/bridge_token`, no tool groups (without tool groups the token file is not read, so the server starts without token and bridge). To pass the token as a variable instead, also set `WHATSAPP_BRIDGE_TOKEN_FILE=` (empty). No token, allowlist, session or `VOLUME` is part of an image; runtime directories come from the deployment.
+- **Health check:** the bridge image declares `HEALTHCHECK CMD ["/usr/local/bin/whatsapp-client","healthcheck"]` (interval 30 s, timeout 5 s, start period 90 s, 3 retries). Podman keeps it only in Docker image format, so the script builds with `--format docker`.
+- **MCP over stdio in a container:** start with `-i` and an init process (`--init`, Compose `init: true`): as PID 1 without init, Python ignores `SIGTERM` and is only killed after the stop timeout. The server still does not exit on stdin EOF (open finding, stage 07.4).
+- **Runtime directory owners:** the bridge refuses directories and token files not owned by its UID. Under rootless Podman a host file appears as `root` inside the container unless the user namespace maps it (e.g. `--userns keep-id:uid=10001,gid=10001`) or it is owned by the mapped UID (`podman unshare chown 10001:10001 …`). Volume initialisation is part of stage 07.4.
+
+Build (no registry login, no push, never `latest`; images are tagged `localhost/…`):
+
+```bash
+deploy/build-images.sh --runtime podman            # release build: clean working tree, tag <commit sha12>
+deploy/build-images.sh --runtime podman --dev      # development build of uncommitted changes, tag dev-<input hash12>
+deploy/build-images.sh --runtime docker --skip-tests
+```
+
+The script builds the bridge, runs the Python test suite in the MCP `test` target (tagged `localhost/whatsapp-mcp-server-test:<tag>`; the script never deletes images), builds the MCP image, and fails if the build inputs changed in between. Labels: `org.opencontainers.image.{source,revision,version,created,licenses}` plus `ch.klf.whatsapp-mcp.build-kind` (`release`/`dev`) and `ch.klf.whatsapp-mcp.context-sha256` (hash of all build inputs). Development builds carry `revision=<HEAD>-dirty` and are not meant to be published. Build-specific labels are passed with `--label` because buildah reuses a cached `LABEL` step even when its build-arg values changed. Licences: MIT for the project; the bridge binary also contains whatsmeow (MPL-2.0).
+
+Reproducibility limits: base images and Python/Go dependencies are pinned, release builds use the commit time for timestamps (`--timestamp` / `SOURCE_DATE_EPOCH`), but the Debian packages (`ffmpeg` and its libraries) are installed from the current archive, so images are not bit-for-bit reproducible. The MCP image is large (about 615 MB, ffmpeg and its libraries about 450 MB). Tested with rootless Podman 4.9.3 (buildah 1.33.7); Docker Engine/BuildKit is not tested yet.
 
 ### Windows Compatibility
 
@@ -589,6 +618,16 @@ Exit code `2` is not used because Docker reserves it for health checks. `whatsap
 ### Dependency security status
 
 The MCP server uses `requests` ≥ 2.34.2 and `urllib3` ≥ 2.8.0, which fix all advisories known for the previous versions (2.32.3 and 2.3.0). `pip-audit` and `osv-scanner` still report advisories for the MCP SDK and its HTTP stack (`mcp`, `starlette`, `anyio`, `h11`), and for `certifi`, `idna`, `pygments` and `python-dotenv`. The server only uses the stdio transport and talks plain HTTP to the bridge on loopback, so the affected HTTP-server, TLS and CLI code paths are not expected to be reachable in local use; these packages will be updated with a full re-audit before remote use. The bridge's remaining `golang.org/x/net` findings concern HTTP/2 code that the loopback HTTP/1.1 API does not use.
+
+Container images (osv-scanner 2.7.1, govulncheck 1.10.0, development images of 2026-12-07), open findings:
+
+| Scan | Findings |
+|---|---|
+| govulncheck, bridge binary | 8 (`golang.org/x/net` incl. HTTP/2 and `html`, `golang.org/x/crypto/openpgp`) |
+| osv-scanner, bridge image (distroless) | 16 Debian (`glibc`, `openssl`) |
+| osv-scanner, MCP image | 705 Debian (mostly libraries pulled in by `ffmpeg`, e.g. `x264`, `tiff`, `openjpeg2`, `libxml2`) and 35 PyPI |
+
+They are not assessed yet; no statement on exploitability or reachability is made. A complete assessment is mandatory before any production deployment: the MCP SDK and HTTP stack in stage 08, all other relevant findings (base images, ffmpeg libraries, Go modules) in stage 09.
 
 ## Technical Details
 

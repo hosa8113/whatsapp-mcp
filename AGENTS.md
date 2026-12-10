@@ -61,6 +61,11 @@ Fork lineage: [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) 
 │   ├── app_logging.py     privacy-preserving stderr logging
 │   ├── pyproject.toml, uv.lock, .python-version
 │   └── tests/             unittest suite; fakes.py and synthetic_db.py provide synthetic doubles
+├── deploy/
+│   ├── Dockerfile.bridge  Go build → distroless base-debian13, UID 10001, HEALTHCHECK via `whatsapp-client healthcheck`
+│   ├── Dockerfile.mcp     uv build → python slim + ffmpeg, UID 10001; target `test` runs the suite (never shipped)
+│   └── build-images.sh    builds both images from one source state; release (clean tree) or --dev; local tags only, no push
+├── .dockerignore                      allowlist of the build context (context = repository root)
 └── whatsmeow-patched/                 external library source; do not modify (see §9)
 ```
 
@@ -185,7 +190,17 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -W default -m unittest discover -s te
 uv lock --check && uv sync --locked --check && uv pip check
 ```
 
-Security checks (tools installed separately; versions used so far: pip-audit 2.10.1 via `uvx`):
+Container images (rootless Podman; no registry login, no push, local `localhost/…` tags only):
+
+```bash
+deploy/build-images.sh --runtime podman          # release build: requires a clean working tree
+deploy/build-images.sh --runtime podman --dev    # development build of uncommitted changes (build-kind=dev)
+bash -n deploy/build-images.sh && shellcheck deploy/build-images.sh
+```
+
+Test containers use `--network none --read-only --cap-drop ALL --security-opt no-new-privileges`, private synthetic directories only, never `whatsapp-bridge/store/`. Never delete images (also your own), build caches, volumes or networks without explicit approval (see §10); never prune.
+
+Security checks (tools installed separately; versions used so far: pip-audit 2.10.1 via `uvx`, govulncheck 1.10.0, osv-scanner 2.7.1):
 
 ```bash
 (cd whatsapp-bridge && govulncheck ./...)                       # with the same Go toolchain first in PATH
@@ -224,6 +239,8 @@ Mutation tests are not scripted in the repository. For security-relevant changes
 - Read the actual code before changing it; do not assume implementation details.
 - Respect the architecture decisions in §3; if a change would contradict them, stop and ask.
 - No destructive operations (deleting data or sessions, force-push, history rewrites, killing processes you did not start) without approval.
+- **Container resources (binding since stage 07.3):** never delete a container image without the maintainer's explicit approval — this includes your own test and development images, untagged images and build caches. No automatic image cleanup, no `podman`/`docker` `prune`, no deletion based on set comparisons (e.g. "everything not in a baseline list"), no forced removal (`rmi -f`). Never change foreign containers, volumes or networks. If a cleanup seems useful, list the concrete candidates with a reason and wait for approval; a corrected cleanup method is not an approval. Belonging to this project is not an implicit deletion approval. Never change foreign projects. Background: in stage 07.3 a cleanup compared `podman images -a` with a baseline taken without `-a` and removed untagged intermediate images that may have belonged to other projects (build caches).
+- **Persistent audit baselines:** comparison data and test baselines that must survive a restart (session/config hashes, container inventories) are never kept only under `/tmp` (WSL clears it on restart; the stage 07.2/07.3 baselines were lost that way). Use a dedicated private audit directory outside the repository, e.g. `${XDG_STATE_HOME:-~/.local/state}/whatsapp-mcp-audit/` (`0700` directories, `0600` files). Store only hashes, metadata and sanitised test results — never copies of tokens, messages or WhatsApp session data. Files are hashed without opening the databases.
 - **During development and testing:** never send a WhatsApp message, pair a device, start or stop a user's bridge, or change client permissions without a concrete approval for that action. Approval in one stage does not carry over to the next.
 - **Never retry a send** automatically, also not after `unknown`, a timeout or an error.
 - Never print tokens, session data, recipients, message contents or policy fingerprints; keep secrets out of command lines and shell history (read them from files, pass them via process substitution or environment).
@@ -275,8 +292,10 @@ Binding requirements for stage 07:
 Open findings (not fixed):
 - Python advisories in `mcp`, `starlette`, `anyio`, `h11` (stage 08) and `certifi`, `idna`, `pygments`, `python-dotenv`; assessed as not reachable in local stdio/loopback use, not verified per advisory.
 - `golang.org/x/net` HTTP/2 advisories (P2), not used by the loopback HTTP/1.1 API.
-- The MCP server (SDK 1.6) does not exit on stdin EOF; clients terminate it.
+- The MCP server (SDK 1.6) does not exit on stdin EOF; clients terminate it. In a container this leaves the container running after the client disconnects (verified with Podman in stage 07.3; fix planned for 07.4). Without an init process Python as PID 1 also ignores `SIGTERM`.
 - Cause of the `library_log` WARN (`Client/Socket`, on disconnect) and a one-time ERROR (`Client`) after first pairing is unknown because library text is not logged; extending the event mapping is optional.
-- Token-file ownership/mode under Docker Compose secrets and rootless Podman is untested (stage 07.4/07.5); the rules are not relaxed for any runtime.
+- Token-file and runtime-directory ownership in containers: under rootless Podman with the default user namespace, host-owned files appear as `root` and are refused (verified); `--userns keep-id:uid=10001,gid=10001` works (verified). Docker Compose secrets are untested (stage 07.4). The rules are not relaxed for any runtime.
+- Container images: base images pinned by digest, but Debian packages (ffmpeg) are not, so builds are not bit-for-bit reproducible. Docker Engine/BuildKit builds are untested.
+- Image scan findings of the stage 07.3 development images (2026-12-07), open and not assessed: govulncheck (bridge binary) 8; osv-scanner bridge image 16 Debian (`glibc`, `openssl`); MCP image 705 Debian (mostly libraries pulled in by `ffmpeg`) and 35 PyPI. No statement on exploitability or reachability is made. A complete assessment of all container and system-package advisories is mandatory before any production deployment: MCP SDK and HTTP stack in stage 08, all other relevant findings (base images, ffmpeg libraries, Go modules) in stage 09.
 
 Architecture decisions for stage 07 (binding, see README → *Container architecture*): E1 separate backend (internal) and egress (bridge only) networks per account; E2 rootless Podman locally, Docker Engine + Compose v2 in production, one Compose-spec configuration; E3 ffmpeg in the MCP image; E4 same user locally, dedicated service user in production, agent without Docker daemon access; E5 new pairing in the container (07.5, separately approved), the existing local session is not migrated; E6 bind mount of a dedicated upload directory per account; E7 linux/amd64 now, arm64 with CI (stage 11).
