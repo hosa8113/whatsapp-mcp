@@ -62,6 +62,9 @@ inputs_sha256() {
 }
 
 revision="$(git rev-parse HEAD)"
+# Policy semantics version of this source state (checked by deploy/preflight.py)
+policy_version="$(sed -n 's/^const policySemanticsVersion = \([0-9][0-9]*\)$/\1/p' whatsapp-bridge/sync_policy.go)"
+[ -n "$policy_version" ] || { echo "policySemanticsVersion not found" >&2; exit 1; }
 source_url="$(git remote get-url origin 2>/dev/null | sed -E 's#^git@([^:]+):#https://\1/#; s#^(https?://)[^@/]+@#\1#; s#\.git$##')"
 context_sha="$(inputs_sha256)"
 
@@ -99,7 +102,8 @@ common=("${build[@]}" --platform "$platform" "${timestamp_args[@]}"
   --label "org.opencontainers.image.version=$version"
   --label "org.opencontainers.image.created=$created"
   --label "ch.klf.whatsapp-mcp.build-kind=$kind"
-  --label "ch.klf.whatsapp-mcp.context-sha256=$context_sha")
+  --label "ch.klf.whatsapp-mcp.context-sha256=$context_sha"
+  --label "ch.klf.whatsapp-mcp.policy-version=$policy_version")
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
