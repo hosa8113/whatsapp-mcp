@@ -41,14 +41,16 @@ Docker support is being prepared: the images exist (see [Container images](#cont
 | # | Decision |
 |---|---|
 | E1 | **Separate networks per account:** a private internal backend network (bridge + MCP server) and an egress network for the bridge only. The MCP server has no direct Internet access, no bridge port is published, no shared network namespace. |
-| E2 | **Podman (rootless) for local development, Docker Engine with Compose v2 in production**, with one Compose-spec configuration and no runtime-specific special cases where avoidable. |
+| E2 | **Podman (rootless) for local development, Docker Engine with a current Docker Compose in production** (locally verified client: Compose v5.8.1, the successor of v2), with one Compose-spec configuration and no runtime-specific special cases where avoidable. |
 | E3 | **ffmpeg in the MCP server image** (full audio support), one image variant. |
 | E4 | **Local development under the developer's user; production under a dedicated service user.** The production AI agent gets no access to the Docker daemon and is not in the `docker` group. |
 | E5 | **New pairing in the container** for the first container test (stage 07.5, separately approved); the existing local session is neither migrated, deleted nor logged out. |
 | E6 | **Bind mount of a dedicated upload directory per account**; no mounts of the home directory or the repository; all file checks stay in place. |
 | E7 | **linux/amd64 now, arm64 with CI/CD** (stage 11); no QEMU/binfmt locally. |
 
-Limits that remain: as long as the agent runs as the same OS user as the containers or the bridge (local development), it can read the token, the configuration and the session; container isolation does not change that. Access to the Docker daemon, the `docker` group or the rootless Podman user is equivalent to full access to all accounts. Not implemented yet: the opt-in for plain HTTP from the MCP server to the bridge over the internal backend network (today `http://` is accepted for loopback only, and `WHATSAPP_SEND_MODE=all` needs a loopback bind), and MCP over Streamable HTTP (stage 08).
+Compose client: locally verified is **Docker Compose v5.8.1**, the successor of the v2 line (v2.40.3 is the last v2 release), installed user-locally in a versioned directory outside `PATH` and used against the rootless Podman API socket; the `docker` wrapper and the system's `docker-compose` v1 stay unchanged. Production uses a current Docker Compose release. Compose files use no `build:` (v5 builds through Bake/buildx); images come from `deploy/build-images.sh`.
+
+Limits that remain: as long as the agent runs as the same OS user as the containers or the bridge (local development), it can read the token, the configuration and the session; container isolation does not change that. Access to the Docker daemon, the `docker` group or the rootless Podman user is equivalent to full access to all accounts. Plain HTTP from the MCP server to the bridge over the internal backend network is an explicit opt-in for exactly one IPv4 endpoint ([`WHATSAPP_BRIDGE_INTERNAL_HTTP`](#internal-http-between-containers)); `WHATSAPP_SEND_MODE=all` still needs a loopback bind. Not implemented yet: the Compose file and MCP over Streamable HTTP (stage 08).
 
 > *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
 
@@ -143,7 +145,8 @@ Both components are configured through environment variables. [`.env.example`](.
 | `WHATSAPP_BRIDGE_TOKEN_FILE` | bridge + MCP server | alternative | – | Absolute path of a file with the token (e.g. a Docker/Podman secret). Exactly one of `WHATSAPP_BRIDGE_TOKEN` and `WHATSAPP_BRIDGE_TOKEN_FILE` may be set. See [Token file](#token-file). |
 | `WHATSAPP_BRIDGE_HOST` | bridge | no | `127.0.0.1` | Bind address of the REST API. A non-loopback address must be set explicitly. |
 | `WHATSAPP_BRIDGE_PORT` | bridge | no | `8080` | Port of the REST API (1–65535). |
-| `WHATSAPP_BRIDGE_URL` | MCP server | no | `http://127.0.0.1:8080` | Bridge base URL without path, query, fragment or credentials. Plain `http` only for loopback hosts. |
+| `WHATSAPP_BRIDGE_URL` | MCP server | no | `http://127.0.0.1:8080` | Bridge base URL without path, query, fragment or credentials. Plain `http` only for loopback hosts, or exactly `http://<WHATSAPP_BRIDGE_INTERNAL_HTTP>`. |
+| `WHATSAPP_BRIDGE_INTERNAL_HTTP` | MCP server | no | empty (off) | Exactly one `A.B.C.D:PORT` in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16 that may be reached over plain `http` (container backend network). See [Internal HTTP between containers](#internal-http-between-containers). |
 | `WHATSAPP_MESSAGES_DB` | MCP server | no | `whatsapp-bridge/store/messages.db` | Message database (opened read-only); relative paths are resolved against the repository root. With `WHATSAPP_MESSAGES_DIR`: `<that directory>/messages.db`. |
 | `WHATSAPP_CHAT_SYNC_MODE` | bridge + MCP server | no | `none` | `none`, `allowlist` or `all`. See [Chat storage policy](#chat-storage-policy). |
 | `WHATSAPP_CHAT_ALLOWLIST` | bridge + MCP server | no | empty | Comma-separated full chat JIDs for `allowlist` mode. Must be empty with `all`. |
@@ -176,6 +179,23 @@ The token is required by the bridge and by the MCP server as soon as any tool gr
 - Exactly one trailing newline is removed (as written by `openssl rand -hex 32 > file`); any other whitespace, control or non-ASCII character is rejected by the normal token validation (length, character set, placeholders, variety).
 - Errors name the variable, never the token or the path. The token is read once at startup; to rotate it, write a new file and restart bridge and MCP server. No token is ever generated or rotated automatically.
 
+#### Internal HTTP between containers
+
+Without `WHATSAPP_BRIDGE_INTERNAL_HTTP` nothing changes: `https` to any host, plain `http` only to loopback. In a container deployment the MCP server reaches the bridge over the per-account internal backend network, which is not loopback. For that case exactly one endpoint can be released explicitly:
+
+```bash
+WHATSAPP_BRIDGE_INTERNAL_HTTP=172.30.10.2:8080   # example only, not a fixed deployment address
+WHATSAPP_BRIDGE_URL=http://172.30.10.2:8080      # must be exactly http://<that endpoint>
+```
+
+- **One canonical IPv4 address and an explicit port:** four decimal octets without leading zeros (octal, hex, integer and short forms are refused), port 1–65535 without leading zero; no host name (so no DNS lookup), no IPv6, no wildcard, no list, no path, query, fragment or user info, no whitespace or control characters.
+- **Only RFC 1918 networks:** 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 — not `ipaddress.is_private`, which also includes loopback, link-local (incl. the metadata address 169.254.169.254), 0.0.0.0/8 and other special ranges. CGNAT (100.64.0.0/10), public addresses and the boundary addresses of the three networks are refused. The network and broadcast address of the actual container subnet must additionally be refused by the deployment's preflight check (stage 07.4c).
+- **Exact coupling:** with the variable set, `WHATSAPP_BRIDGE_URL` must be the identical string `http://<ip>:<port>`; another IP, port, scheme, a trailing slash or a different spelling is a configuration error (exit code 2). Nothing is normalised.
+- **Transport:** unchanged rules (`trust_env=False`, no redirects, bearer header, fixed REST paths, size limits, deadlines, no retries). In addition the HTTP session of every request has a single transport adapter, mounted for the configured base URL only, which re-checks scheme, host and port of each prepared request; any other target fails before a connection is made. No tool takes a host, URL or port.
+- **Bridge:** no change. It binds to the configured `WHATSAPP_BRIDGE_HOST`; `WHATSAPP_SEND_MODE=all` is still refused for a non-loopback bind.
+
+**This is plain HTTP.** The bearer token and all requests and answers (including message texts and recipients) cross the backend network unencrypted. A private address does **not** authenticate the bridge cryptographically: whoever can take over that address or read that network can read the token and impersonate the bridge. The mode is only acceptable on an isolated per-account internal network with exactly the bridge and its MCP server attached, no published ports and no other containers; it is not meant for LAN or host networks. Container hardening such as `cap_drop: ALL` (no `NET_RAW`) reduces but does not rule out network attacks from a compromised container on the same network. Peer authentication (TLS with certificate pinning or mutual TLS) is an open finding for stages 09/10.
+
 Container runtimes (expected behaviour, **not yet tested** — open item for stages 07.4/07.5): a Docker Compose file secret (without Swarm) is a bind mount that keeps the owner and mode of the host file, so the host file must belong to the container's UID (planned: 10001) with mode `0400`/`0600`. Rootless Podman maps the host user to `root` inside the container, so a file owned by the host user appears `root`-owned and is refused; it then needs `podman unshare chown 10001:10001 <file>` or explicit secret `uid`/`gid`/`mode` options. The rules above are not relaxed for any runtime.
 
 ### Runtime directories and file security
@@ -196,7 +216,7 @@ whatsapp-bridge/                 (bridge working directory)
 - **Separation:** the runtime directories (three, or four with `WHATSAPP_MESSAGES_DIR`) must not be equal or nested — checked on the configured paths and again on the real paths after resolving symlinks. They must not be symlinks and must be owned by the current user.
 - **Permissions (Linux/macOS):** both processes run with umask `0077`. Missing directories are created with `0700`; database files are created with `0600` before SQLite opens them, so SQLite's WAL/SHM/journal files inherit `0600`. Too open permissions of exactly these directories and database files are tightened (with a warning); nothing else is changed and nothing is changed recursively. Symlinked or hard-linked database files stop the bridge.
 - **Sending files:** `send_file`/`send_audio_message` only accept a file name or an absolute path **directly** inside the upload directory (no subdirectories). Both the MCP server and — independently — the bridge open the file relative to the directory (Go `os.Root`, Python `dir_fd` + `O_NOFOLLOW`) and check the *opened* file: regular file, exactly one hard link, size limit, not a symlink (also inside the directory), not a FIFO/device/socket/directory. Files that look like databases, sessions or keys (names like `*.db`, `.env`, `*.key`, `*.pem`, `id_*`; SQLite or private-key content) are refused — a heuristic, not a guarantee: never put secrets into the upload directory.
-- **Audio conversion:** ffmpeg reads the already verified file descriptor via stdin (`-protocol_whitelist pipe`, no shell, no file paths) and writes to a new `0600` file in the upload directory that is removed after sending, also on errors. Size (output ≤ upload limit) and run time (120 s) are limited. ffmpeg must be installed for non-`.ogg` audio.
+- **Audio conversion:** ffmpeg reads the already verified file descriptor via stdin (`-protocol_whitelist pipe`, no shell, no file paths) and writes to a new `0600` file in the upload directory that is removed after sending, also on errors. Size (output ≤ upload limit) and run time (120 s) are limited. ffmpeg gets only `PATH` as its environment (no token or other configuration is inherited). ffmpeg must be installed for non-`.ogg` audio.
 - **Downloads:** media is streamed to disk and aborted once it exceeds the download limit (the size announced in the message metadata is checked first). File names are generated internally (`<type>-<hash><ext>`); neither the chat JID nor the sender's file name is used as a path. Files are created exclusively with `0600` and never overwrite existing files; downloading the same message again returns the existing file. The original file name is returned as metadata.
 - **Request bodies:** every REST body is limited after authentication; `413` if exceeded (also for chunked bodies), `400` for invalid JSON or data after the JSON object.
 
@@ -240,14 +260,14 @@ Two images are built from the same source state with `deploy/build-images.sh` (c
 | Image | Build stage | Runtime base | Contents |
 |---|---|---|---|
 | `whatsapp-bridge` (`deploy/Dockerfile.bridge`) | `docker.io/library/golang:1.26.11-trixie` (CGO, `-trimpath -buildvcs=false -ldflags "-s -w"`, `go mod verify`) | `gcr.io/distroless/base-debian13:nonroot` | only `/usr/local/bin/whatsapp-client` (needs `libc.so.6` only); no shell, no package manager |
-| `whatsapp-mcp-server` (`deploy/Dockerfile.mcp`) | `docker.io/library/python:3.11.18-slim-trixie` + `ghcr.io/astral-sh/uv:0.13.13`, `uv sync --locked --no-dev --no-install-project` | same Python image + Debian `ffmpeg` (`--no-install-recommends`) | `/app/.venv` and the 10 server modules; tests only in the separate `test` target |
+| `whatsapp-mcp-server` (`deploy/Dockerfile.mcp`) | `docker.io/library/python:3.11.18-slim-trixie` + `ghcr.io/astral-sh/uv:0.13.13`, `uv sync --locked --no-dev --no-install-project` | same Python image + Debian `ffmpeg` (`--no-install-recommends`) | `/app/.venv` and the 12 server modules; tests only in the separate `test` target |
 
 All base images are pinned to multi-arch index digests in the Dockerfiles; `--platform` selects `linux/amd64` (arm64 follows with CI, stage 11).
 
 - **Non-root:** both run as `10001:10001` (numeric `USER`). Application files are owned by root and not writable; the bridge image contains no file owned by UID 10001, the MCP image no setuid/setgid program. Both work with a read-only root filesystem: the bridge writes only to the mounted runtime directories, the MCP server only to `/tmp` (Docker: `--tmpfs /tmp`; Podman adds one with `--read-only`).
 - **Defaults (deny by default):** bridge `WHATSAPP_STORE_DIR=/data/session`, `WHATSAPP_MESSAGES_DIR=/data/messages`, `WHATSAPP_MEDIA_UPLOAD_DIR=/data/media/uploads`, `WHATSAPP_MEDIA_DOWNLOAD_DIR=/data/media/downloads`, `WHATSAPP_BRIDGE_TOKEN_FILE=/run/secrets/bridge_token`, `WHATSAPP_SEND_MODE=none`, `WHATSAPP_CHAT_SYNC_MODE=none`, loopback bind. MCP server `WHATSAPP_MESSAGES_DB=/data/messages/messages.db`, `WHATSAPP_MEDIA_UPLOAD_DIR=/data/media/uploads`, `WHATSAPP_BRIDGE_TOKEN_FILE=/run/secrets/bridge_token`, no tool groups (without tool groups the token file is not read, so the server starts without token and bridge). To pass the token as a variable instead, also set `WHATSAPP_BRIDGE_TOKEN_FILE=` (empty). No token, allowlist, session or `VOLUME` is part of an image; runtime directories come from the deployment.
 - **Health check:** the bridge image declares `HEALTHCHECK CMD ["/usr/local/bin/whatsapp-client","healthcheck"]` (interval 30 s, timeout 5 s, start period 90 s, 3 retries). Podman keeps it only in Docker image format, so the script builds with `--format docker`.
-- **MCP over stdio in a container:** start with `-i` and an init process (`--init`, Compose `init: true`): as PID 1 without init, Python ignores `SIGTERM` and is only killed after the stop timeout. The server still does not exit on stdin EOF (open finding, stage 07.4).
+- **MCP over stdio in a container:** start with `-i`. The server ends on stdin EOF, `SIGTERM` and `SIGINT` itself, also as PID 1 (see [MCP server shutdown](#mcp-server-shutdown)); an init process (`--init`, Compose `init: true`) is still required for reaping orphaned processes and signal forwarding. Images built before this change do not contain the lifecycle code (not tested in a container yet, stage 07.4d).
 - **Runtime directory owners:** the bridge refuses directories and token files not owned by its UID. Under rootless Podman a host file appears as `root` inside the container unless the user namespace maps it (e.g. `--userns keep-id:uid=10001,gid=10001`) or it is owned by the mapped UID (`podman unshare chown 10001:10001 …`). Volume initialisation is part of stage 07.4.
 
 Build (no registry login, no push, never `latest`; images are tagged `localhost/…`):
@@ -525,6 +545,8 @@ time=2026-12-07T14:05:13.001+01:00 level=WARN component=bridge event=rest_reques
 | `wait_for_message` | 0 < timeout ≤ **120 s**; policy re-check every 5 s; poll every 0.5 s | MCP server |
 | `content_pattern` evaluation | 1 s per message (worker process is killed) | MCP server |
 | ffmpeg conversion | 120 s | MCP server |
+| MCP server shutdown: running tool call | 7 s grace, then answered as interrupted and forced exit (code 3) | `lifecycle.py` |
+| MCP server shutdown: writing remaining answers / reaping children (forced path) | 1 s / 1 s | `lifecycle.py` |
 
 Bridge deadlines are context deadlines: they cancel the running whatsmeow or SQLite operation, not only the HTTP response, and a disconnecting client cancels them too. The deadline of whatsmeow's *connection* context also controls the lifetime of the connection, so only the *wait* for the initial connection is bounded.
 
@@ -532,11 +554,22 @@ A `requests` read timeout only limits each single wait for data — a response t
 
 ### Unclear message delivery
 
-Once the bridge has handed a message to WhatsApp, a timeout or cancellation does not mean the message was not delivered. `/api/send` returns `status` `sent` (200), `failed` (500, e.g. not connected, upload failed, rejected by the server), `denied` (403, refused by the [send policy](#send-policy), definitely not sent) or **`unknown` (504)**. The MCP tools report *"Delivery status unknown … may have been delivered. Do not resend automatically"* for `unknown`, for a read/total timeout and for a connection that broke after the request was sent; only a failed connection attempt is reported as *not sent*. **Nothing is ever retried automatically** — neither by the bridge nor by the MCP server.
+Once the bridge has handed a message to WhatsApp, a timeout or cancellation does not mean the message was not delivered. `/api/send` returns `status` `sent` (200), `failed` (500, e.g. not connected, upload failed, rejected by the server), `denied` (403, refused by the [send policy](#send-policy), definitely not sent) or **`unknown` (504)**. The MCP tools report *"Delivery status unknown … may have been delivered. Do not resend automatically"* for `unknown`, for a read/total timeout and for a connection that broke after the request was sent; only a failed connection attempt is reported as *not sent*. **Nothing is ever retried automatically** — neither by the bridge nor by the MCP server, not after a timeout, a shutdown or a restart (the MCP server keeps no queue of messages).
+
+Shutdown of the MCP server while a send tool runs (see [MCP server shutdown](#mcp-server-shutdown)):
+
+| Phase when the shutdown begins | Result |
+|---|---|
+| call not started yet (waiting, or arriving later) | *"Not sent … the call was not executed"* — definitely not sent |
+| started, message not yet handed to the bridge (pre-check, file checks, ffmpeg) | ffmpeg is killed; `POST /api/send` is no longer made — *"Not sent …"* |
+| `POST /api/send` under way, bridge answers within the grace period | the bridge's answer (`sent`, `failed`, `denied`, `unknown`) is returned as usual |
+| `POST /api/send` under way, no answer within the grace period | *"Delivery status unknown: the MCP server stopped before the bridge answered …"*, then forced exit |
+
+Ending the MCP call does not cancel anything by itself: the bridge carries on until its own deadline or until the HTTP connection closes. The bridge derives the send deadline from the request, so a closed connection cancels the WhatsApp operation at whatever point it has reached — the message may or may not have gone out; the outcome is unknown. A call cancelled by the client (`notifications/cancelled`) is answered by the SDK with *"Request cancelled"*; the tool thread is not stopped, so a send may still be delivered. Neither case is checked or repeated through additional WhatsApp calls.
 
 ### `wait_for_message` limits
 
-`timeout_seconds` must be a number with 0 < value ≤ 120; other values (negative, zero, NaN, infinity, booleans, strings) are rejected before any bridge or database access. The wait is measured with a monotonic clock and includes the policy checks. While waiting the tool blocks the MCP server (the SDK runs tools in its event loop), which is why the maximum is limited.
+`timeout_seconds` must be a number with 0 < value ≤ 120; other values (negative, zero, NaN, infinity, booleans, strings) are rejected before any bridge or database access. The wait is measured with a monotonic clock and includes the policy checks. While waiting the tool occupies the MCP server's single tool slot (tool calls run one at a time), which is why the maximum is limited. On a server shutdown the wait ends at the next poll (at most 0.5 s, plus a running policy check or regex evaluation) with *"Stopped waiting: the MCP server is shutting down"*; the regex worker is killed.
 
 `content_pattern` (≤ 200 characters) is evaluated case-insensitively in a separate Python worker process (isolated mode, empty environment, no token) with a limit of 1 s per message; the length limit alone does not prevent catastrophic backtracking (`(a+)+$` takes seconds on 27 characters and hours on 40). If the limit is exceeded, the worker is killed and the call returns an error.
 
@@ -558,6 +591,27 @@ At most `WHATSAPP_MEDIA_MAX_CONCURRENT` (default 2) media uploads or downloads r
 ### Graceful shutdown
 
 On `SIGINT`/`SIGTERM` the bridge first reports `stopping` (not ready), then stops accepting requests, lets running requests finish for up to 15 s, then cancels remaining operations, closes the HTTP server, **disconnects** the WhatsApp socket and closes the databases. It never logs out: the linked device and the session stay valid. Leftover temporary download files (`.partial-*`) are removed at start and shutdown.
+
+### MCP server shutdown
+
+The MCP server (stdio) does not use the SDK's `FastMCP.run()`: with MCP SDK 1.6.0 it never ended on stdin EOF, and tools ran inside the event loop, so nothing could react while a tool was blocking. `lifecycle.py` runs the server instead:
+
+- **Tools in a worker thread, one at a time.** Every tool call runs in its own daemon thread; an asynchronous slot lets only one call run at any time, as before (no additional parallelism, no thread pool). A call cancelled by the client keeps the slot until its thread has really ended. At most 16 calls wait for the slot; further calls are refused at once (*"Not executed: too many tool calls are waiting …"*, send tools *"Not sent …"*), so a flooding client cannot grow the queue without bound. Each call opens its own SQLite connection and HTTP session in that thread; nothing is shared between threads. Tool names, signatures and schemas are unchanged.
+- **One stdin reader.** The SDK's stdin reader remains the only reader. Two relays pass the SDK's message streams on unchanged and only note request ids; after EOF the inbound relay keeps the stream to the session open, so requests received before EOF are still answered.
+- **Public SDK interfaces only:** `stdio_server(stdout=…)` (the same stdout file the SDK would create, wrapped only to count completed writes), the low-level `Server` with its handler decorators and FastMCP's public `list_tools`/`call_tool`/… methods. A test compares capabilities and handlers with FastMCP's own wiring and pins SDK 1.6.0; the code has to be reviewed again with the SDK upgrade in stage 08.
+- **Triggers:** stdin EOF, `SIGTERM`, `SIGINT` (also as PID 1 without init), a failing stdout or a failing SDK session. Repeated triggers are ignored; the signal handler only schedules the shutdown on the event loop.
+
+Sequence:
+
+1. **No new tool calls.** Calls that have not started (waiting or arriving later, also requests received just before EOF) are answered with an error *"Not executed: the MCP server is shutting down"* (send tools: *"Not sent …"*). Other requests (`tools/list`, `ping`) are still answered. Registered child processes (regex worker, ffmpeg) are killed immediately; `wait_for_message` returns at its next poll; a send that has not reached `POST /api/send` is not sent.
+2. **Grace period of 7 s** for a running call; its answer is written to stdout.
+3. **Exit code 0** (controlled) when every received request has been answered and written and no call is running. Idle, this takes well under a second.
+4. **Forced exit, code 3**, if a call is still running after 7 s (typically a bridge request that has not answered): the call is answered as interrupted (a send already handed to the bridge: *delivery status unknown*), remaining answers get 1 s, child processes are killed again and reaped (1 s), then the process ends. Total at most about 9 s, below the planned Compose `stop_grace_period` of 15 s. The interrupted thread ends with the process; nothing is resumed or repeated at the next start.
+5. **Exit code 1** if stdout or the SDK session failed (answers may be lost); running calls still get the grace period. SDK 1.6.0 ends its session on some invalid client input (e.g. an unknown request method or a request before `initialized`); the server then ends with code 1 instead of hanging (before: traceback on stderr). Code 2 remains the configuration error.
+
+The process always ends with `os._exit` after these steps, because the SDK reads stdin in a worker thread that cannot be interrupted. Before that, child processes are killed (via pidfd, so a reused PID can never be hit; only processes the server registered itself) and reaped, and log handlers are flushed. stdout carries only complete JSON-RPC lines; all shutdown messages go to stderr as log events (`mcp_server_stopping`, `tool_call_refused`, `tool_call_cancelled`, `tool_call_interrupted`, `mcp_child_terminated`, `mcp_shutdown_timeout`, `mcp_transport_failed`, `mcp_server_stopped`) with reason, tool name, counters and exit code only — no recipients, contents, paths or tokens.
+
+Limits: a running tool cannot be stopped from outside except by ending the process (Python threads cannot be interrupted); the grace period bounds this. A `SIGTERM` during startup (before the event loop runs, e.g. while the send policy is fetched, at most 8 s) is recorded and handled right after (tested: exit 0 without any MCP output right after the policy answer); the shutdown time limits therefore apply from a running server on. `SIGKILL` bypasses all of this: ffmpeg then ends when its input or output ends, the regex worker through its parent-death signal.
 
 ### Pairing and headless operation
 
