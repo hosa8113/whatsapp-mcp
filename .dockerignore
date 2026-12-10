@@ -1,0 +1,51 @@
+# Build context for deploy/Dockerfile.bridge and deploy/Dockerfile.mcp
+# (context = repository root, because go.mod uses ../whatsmeow-patched).
+#
+# Allowlist: everything is excluded unless re-included below. Sensitive
+# patterns are excluded again afterwards, also inside re-included
+# directories. Do not use broad name patterns such as *token* or **/store:
+# whatsmeow-patched contains reportingtoken.go, binary/token/ and store/.
+*
+!whatsmeow-patched/
+!whatsapp-bridge/go.mod
+!whatsapp-bridge/go.sum
+!whatsapp-bridge/*.go
+!whatsapp-mcp-server/pyproject.toml
+!whatsapp-mcp-server/uv.lock
+!whatsapp-mcp-server/.python-version
+!whatsapp-mcp-server/*.py
+!whatsapp-mcp-server/tests/
+!testdata/
+!.env.example
+
+# Never, even inside re-included directories
+**/.git
+**/.opencode
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite3
+**/*-wal
+**/*-shm
+**/*-journal
+**/.env
+**/.env.*
+**/*.env
+**/bridge_token
+**/*.token
+**/secrets
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.orig
+**/*.bak
+**/*.tar
+**/*~
+**/*.swp
+
+# The documented template is needed by the configuration tests
+!.env.example

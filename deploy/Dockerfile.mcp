@@ -1,0 +1,75 @@
+# WhatsApp MCP server (Python 3.11, MCP over stdio) with ffmpeg.
+# Build with deploy/build-images.sh; the context is the repository root.
+# Targets: runtime (the image) and test (runs the unittest suite on top of
+# the runtime stage with synthetic data only; never shipped).
+
+ARG PYTHON_IMAGE=docker.io/library/python:3.11.18-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af
+
+FROM ${UV_IMAGE} AS uv
+
+FROM ${PYTHON_IMAGE} AS build
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_LOCKED=1 UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3.11 UV_PROJECT_ENVIRONMENT=/app/.venv UV_NO_CACHE=1
+WORKDIR /src
+COPY whatsapp-mcp-server/pyproject.toml whatsapp-mcp-server/uv.lock whatsapp-mcp-server/.python-version ./
+# Dependencies exactly as locked; the project itself is plain modules.
+# Permissions are fixed here: a chmod in the runtime stage would copy the
+# whole environment into another layer.
+RUN uv sync --locked --no-dev --no-install-project \
+ && rm -f /app/.venv/.lock \
+ && chmod -R go-w /app/.venv
+
+FROM ${PYTHON_IMAGE} AS runtime
+ARG PYTHON_IMAGE
+# source, revision, version, created, build-kind and context-sha256 are
+# set with --label by build-images.sh: buildah reuses a cached LABEL step
+# even if its build-arg values changed.
+LABEL org.opencontainers.image.title="whatsapp-mcp-server" \
+      org.opencontainers.image.description="MCP server (stdio) for the whatsapp-mcp bridge" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.base.name="${PYTHON_IMAGE}"
+
+# ffmpeg converts audio for send_audio_message (E3)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg \
+ && rm -rf /var/lib/apt/lists/* \
+ && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
+ && groupadd --gid 10001 mcp \
+ && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin mcp
+
+COPY --from=build --chown=0:0 /app/.venv /app/.venv
+COPY --chown=0:0 --chmod=0644 whatsapp-mcp-server/main.py whatsapp-mcp-server/config.py whatsapp-mcp-server/bridge_client.py \
+     whatsapp-mcp-server/privacy.py whatsapp-mcp-server/send_guard.py whatsapp-mcp-server/whatsapp.py \
+     whatsapp-mcp-server/media_files.py whatsapp-mcp-server/audio.py whatsapp-mcp-server/regex_guard.py \
+     whatsapp-mcp-server/app_logging.py /app/
+RUN /app/.venv/bin/python -m compileall -q --invalidation-mode checked-hash /app/*.py
+
+# No tool groups by default; send is never enabled implicitly. Without tool
+# groups the token file is not read, so the server starts without it.
+ENV PATH=/app/.venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    WHATSAPP_MESSAGES_DB=/data/messages/messages.db \
+    WHATSAPP_MEDIA_UPLOAD_DIR=/data/media/uploads \
+    WHATSAPP_BRIDGE_TOKEN_FILE=/run/secrets/bridge_token \
+    WHATSAPP_MCP_TOOL_GROUPS=
+
+USER 10001:10001
+WORKDIR /app
+# -E ignores PYTHON* variables (e.g. PYTHONPATH), -s the user site, -B and -u
+# replace PYTHONDONTWRITEBYTECODE/PYTHONUNBUFFERED. stdout is the MCP channel.
+ENTRYPOINT ["/app/.venv/bin/python", "-B", "-E", "-s", "-u", "/app/main.py"]
+
+FROM runtime AS test
+# Repository layout expected by the tests (PROJECT_ROOT = /src)
+COPY --chown=0:0 whatsapp-mcp-server/ /src/whatsapp-mcp-server/
+COPY --chown=0:0 testdata/ /src/testdata/
+COPY --chown=0:0 .env.example /src/.env.example
+# The runtime defaults must not leak into tests that build their own environment
+ENV WHATSAPP_MESSAGES_DB= WHATSAPP_MEDIA_UPLOAD_DIR= WHATSAPP_BRIDGE_TOKEN_FILE= WHATSAPP_MCP_TOOL_GROUPS=
+WORKDIR /src/whatsapp-mcp-server
+RUN python -B -W default -m unittest discover -s tests -t . > /tmp/unittest.log 2>&1; rc=$?; \
+    tail -n 3 /tmp/unittest.log; echo "ResourceWarnings: $(grep -c ResourceWarning /tmp/unittest.log)"; \
+    rm -f /tmp/unittest.log; exit $rc
