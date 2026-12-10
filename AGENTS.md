@@ -15,7 +15,8 @@ Fork lineage: [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) 
 | `whatsmeow-patched/`: vendored whatsmeow source (2026-10-06 snapshot), used through a `replace` directive in `go.mod` | implemented, external code |
 | Deny-by-default chat storage, deny-by-default sending with a recipient allowlist, MCP tool groups | implemented |
 | MCP Streamable HTTP transport | **planned** (stage 08) |
-| Docker / Docker Compose operation, several isolated accounts | **planned** (stage 07) |
+| Container images (`deploy/Dockerfile.*`, `deploy/build-images.sh`) | implemented |
+| Compose deployment per account (`deploy/compose.yaml`, `compose.sh`, `init-account.sh`, `preflight.py`) | implemented and tested against synthetic inventories and `compose config`; **not yet run against a container engine** (stage 07.4d) |
 | Native multi-account support in one bridge | **planned, optional** (stage 14) |
 
 **Risk:** whatsmeow uses the *unofficial* WhatsApp Web multi-device protocol. Accounts can be temporarily or permanently banned, and WhatsApp regularly rejects outdated client versions (`Client outdated (405)`). Use a dedicated test account for experiments.
@@ -66,7 +67,14 @@ Fork lineage: [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) 
 ├── deploy/
 │   ├── Dockerfile.bridge  Go build → distroless base-debian13, UID 10001, HEALTHCHECK via `whatsapp-client healthcheck`
 │   ├── Dockerfile.mcp     uv build → python slim + ffmpeg, UID 10001; target `test` runs the suite (never shipped)
-│   └── build-images.sh    builds both images from one source state; release (clean tree) or --dev; local tags only, no push
+│   ├── build-images.sh    builds both images from one source state; release (clean tree) or --dev; local tags only, no push
+│   ├── compose.yaml       one project per account: bridge, mcp (profile mcp), bridge-pair (profile pairing); external volumes
+│   ├── compose.secret-bind.yaml  alternative token mount (read-only bind instead of a Compose secret)
+│   ├── compose.sh         wrapper: <account> <operation>, fixed operation allowlist, no argument passthrough
+│   ├── init-account.sh    explicit account initialisation (volumes, upload dir, token owner via podman unshare); --plan
+│   ├── preflight.py       stdlib only: strict account-file parser, network/route/volume/image/UID-mapping checks, Compose invocation
+│   ├── account.conf.example  synthetic account file
+│   └── tests/             deployment tests (FakeHost: synthetic engine, routes and UID mapping; compose config with two accounts)
 ├── .dockerignore                      allowlist of the build context (context = repository root)
 └── whatsmeow-patched/                 external library source; do not modify (see §9)
 ```
@@ -90,6 +98,7 @@ Not versioned, never commit: `whatsapp-bridge/store/` (session `whatsapp.db` wit
 13. **Readiness has one source.** `lifecycle` in `readiness.go` decides readiness: REST listening **and** a login confirmed by `events.Connected` for the current socket. An open socket (`IsConnected`) or a stale `IsLoggedIn` alone never means ready; `logged_out` and `stopping` are final. `GET /api/health` is authenticated like every route, reads only the lifecycle (no database, no WhatsApp call) and returns only `live`, `rest`, `whatsapp`, `ready`, `policy_version`.
 14. **Session keys stay out of the messages directory.** With `WHATSAPP_MESSAGES_DIR`, `whatsapp.db` and `messages.db` live in separate, non-nested directories; no code may place session data there or move, copy or overwrite databases automatically. `messages.db` keeps the rollback journal (never switch it to WAL: read-only readers would then need a writable `-shm`).
 15. **MCP server lifecycle.** The server runs through `lifecycle.run_stdio`, never `FastMCP.run()`. Tools are registered only through `ToolRunner.wrap` (worker thread, at most one call at a time, at most `MAX_WAITING_CALLS` waiting; the slot is held until the thread ends). The SDK's stdin reader stays the only stdin reader; relays pass messages on unchanged. Only public SDK interfaces are used; re-review `lifecycle.py` with every SDK upgrade (`SdkCompatibilityTests` pins 1.6.0). Every `POST /api/send` goes through `whatsapp._post_send` (`shutdown.begin_send`), every child process is registered with `shutdown.register_child`. Exit codes: 0 controlled, 1 transport/SDK failure, 2 configuration, 3 forced (grace period exceeded).
+16. **Compose deployment.** Containers of an account are run only through `deploy/compose.sh` (fixed operations, no passthrough, clean environment, `--env-file /dev/null`, `--no-build`/`--pull never`). Account files are parsed by `preflight.py`, never sourced. Inventories are read-only and deny on failure; own networks and volumes are recognised only by exact name and labels and are never adopted, changed or removed when they do not match. Resources are created only by `init-account.sh` (volumes, upload directory, token owner) and by Compose (networks, containers). The MCP service never gets the session volume, egress or a fixed IP; the messages volume stays read-only for it; the bridge never binds to `0.0.0.0`. Keep `compose.yaml`, `preflight.py` and `deploy/tests` consistent; `MIN_REVISION` in `preflight.py` only moves forward.
 
 ## 4. Security mechanisms and their limits
 
@@ -205,6 +214,13 @@ deploy/build-images.sh --runtime podman --dev    # development build of uncommit
 bash -n deploy/build-images.sh && shellcheck deploy/build-images.sh
 ```
 
+Compose deployment (no engine needed; `compose config` only; never initialise or start real accounts without approval):
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -I -B -W default -m unittest discover -s deploy/tests -t deploy   # ~1 s, uses Compose v5.8.1 if present
+bash -n deploy/compose.sh deploy/init-account.sh && shellcheck deploy/compose.sh deploy/init-account.sh
+```
+
 Test containers use `--network none --read-only --cap-drop ALL --security-opt no-new-privileges`, private synthetic directories only, never `whatsapp-bridge/store/`. Never delete images (also your own), build caches, volumes or networks without explicit approval (see §10); never prune.
 
 Security checks (tools installed separately; versions used so far: pip-audit 2.10.1 via `uvx`, govulncheck 1.10.0, osv-scanner 2.7.1):
@@ -302,7 +318,11 @@ Open findings (not fixed):
 - MCP lifecycle (stage 07.4b): EOF/`SIGTERM`/`SIGINT` handling is verified with local subprocess tests only, not yet in a container (stage 07.4d). `lifecycle.py` depends on the behaviour of MCP SDK 1.6.0 (stdio transport, session streams); re-review it with the SDK upgrade in stage 08. SDK 1.6.0 ends its session on some invalid client input (unknown request method); the server then exits with code 1.
 - Internal HTTP between MCP server and bridge has no peer authentication or encryption (TLS / certificate pinning: stages 09/10).
 - Cause of the `library_log` WARN (`Client/Socket`, on disconnect) and a one-time ERROR (`Client`) after first pairing is unknown because library text is not logged; extending the event mapping is optional.
-- Token-file and runtime-directory ownership in containers: under rootless Podman with the default user namespace, host-owned files appear as `root` and are refused (verified); `--userns keep-id:uid=10001,gid=10001` works (verified). Docker Compose secrets are untested (stage 07.4). The rules are not relaxed for any runtime.
+- Token-file and runtime-directory ownership in containers: under rootless Podman with the default user namespace, host-owned files appear as `root` and are refused (verified); `--userns keep-id:uid=10001,gid=10001` works (verified). The Compose deployment provisions host files for the mapped UID 10001 instead (`init-account.sh`); whether Compose secrets apply `uid`/`gid`/`mode` and whether Compose can read the provisioned token file are untested (stage 07.4d; fallback `SECRET_MOUNT=bind`). The rules are not relaxed for any runtime.
+- Compose deployment (stage 07.4c): tested only against synthetic inventories and `compose config`; not run against an engine (stage 07.4d): network isolation between accounts, internal network without Internet, fixed bridge IP, limits, log rotation, `noexec` tmpfs with ffmpeg/regex worker, health status, MCP lifecycle behind `compose run`.
+- No session lock in the bridge: `compose.sh` serialises its own lifecycle operations (`flock`) and refuses to start bridge or pairing while another container of the same engine uses the session volume, but a direct `podman`/`docker run` on the same volume, or a race with an engine restart, can still open one session twice. A bridge-side exclusive lock on the session directory would close this (Go change, needs approval).
+- Image tag time-of-check/time-of-use: `preflight.py` checks the image behind a tag, Compose resolves the tag again at start; a re-pointed tag is not detected (pin IDs/digests; passing the verified ID to Compose is a possible follow-up).
+- Upload directory under rootless Podman is owned by the mapped UID 10001; the host user cannot place files there without an import step (proposal: `compose.sh <account> import-upload <file>`, not implemented).
 - Container images: base images pinned by digest, but Debian packages (ffmpeg) are not, so builds are not bit-for-bit reproducible. Docker Engine/BuildKit builds are untested.
 - Image scan findings of the stage 07.3 development images (2026-12-07), open and not assessed: govulncheck (bridge binary) 8; osv-scanner bridge image 16 Debian (`glibc`, `openssl`); MCP image 705 Debian (mostly libraries pulled in by `ffmpeg`) and 35 PyPI. No statement on exploitability or reachability is made. A complete assessment of all container and system-package advisories is mandatory before any production deployment: MCP SDK and HTTP stack in stage 08, all other relevant findings (base images, ffmpeg libraries, Go modules) in stage 09.
 

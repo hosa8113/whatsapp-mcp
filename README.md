@@ -36,7 +36,7 @@ This fork will receive improvements over time. Planned and candidate items are t
 
 ### Container architecture (planned, decided)
 
-Docker support is being prepared: the images exist (see [Container images](#container-images)), a Compose file does not yet. These decisions are binding for that work:
+Docker support: the images exist (see [Container images](#container-images)); the Compose deployment is implemented but not yet run against a container engine (see [Compose deployment](#compose-deployment)). These decisions are binding:
 
 | # | Decision |
 |---|---|
@@ -50,7 +50,7 @@ Docker support is being prepared: the images exist (see [Container images](#cont
 
 Compose client: locally verified is **Docker Compose v5.8.1**, the successor of the v2 line (v2.40.3 is the last v2 release), installed user-locally in a versioned directory outside `PATH` and used against the rootless Podman API socket; the `docker` wrapper and the system's `docker-compose` v1 stay unchanged. Production uses a current Docker Compose release. Compose files use no `build:` (v5 builds through Bake/buildx); images come from `deploy/build-images.sh`.
 
-Limits that remain: as long as the agent runs as the same OS user as the containers or the bridge (local development), it can read the token, the configuration and the session; container isolation does not change that. Access to the Docker daemon, the `docker` group or the rootless Podman user is equivalent to full access to all accounts. Plain HTTP from the MCP server to the bridge over the internal backend network is an explicit opt-in for exactly one IPv4 endpoint ([`WHATSAPP_BRIDGE_INTERNAL_HTTP`](#internal-http-between-containers)); `WHATSAPP_SEND_MODE=all` still needs a loopback bind. Not implemented yet: the Compose file and MCP over Streamable HTTP (stage 08).
+Limits that remain: as long as the agent runs as the same OS user as the containers or the bridge (local development), it can read the token, the configuration and the session; container isolation does not change that. Access to the Docker daemon, the `docker` group or the rootless Podman user is equivalent to full access to all accounts. Plain HTTP from the MCP server to the bridge over the internal backend network is an explicit opt-in for exactly one IPv4 endpoint ([`WHATSAPP_BRIDGE_INTERNAL_HTTP`](#internal-http-between-containers)); `WHATSAPP_SEND_MODE=all` still needs a loopback bind. Not implemented yet: MCP over Streamable HTTP (stage 08).
 
 > *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
 
@@ -189,14 +189,14 @@ WHATSAPP_BRIDGE_URL=http://172.30.10.2:8080      # must be exactly http://<that 
 ```
 
 - **One canonical IPv4 address and an explicit port:** four decimal octets without leading zeros (octal, hex, integer and short forms are refused), port 1–65535 without leading zero; no host name (so no DNS lookup), no IPv6, no wildcard, no list, no path, query, fragment or user info, no whitespace or control characters.
-- **Only RFC 1918 networks:** 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 — not `ipaddress.is_private`, which also includes loopback, link-local (incl. the metadata address 169.254.169.254), 0.0.0.0/8 and other special ranges. CGNAT (100.64.0.0/10), public addresses and the boundary addresses of the three networks are refused. The network and broadcast address of the actual container subnet must additionally be refused by the deployment's preflight check (stage 07.4c).
+- **Only RFC 1918 networks:** 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 — not `ipaddress.is_private`, which also includes loopback, link-local (incl. the metadata address 169.254.169.254), 0.0.0.0/8 and other special ranges. CGNAT (100.64.0.0/10), public addresses and the boundary addresses of the three networks are refused. The network, broadcast and gateway address of the actual container subnet are refused by the deployment preflight ([Compose deployment](#compose-deployment)).
 - **Exact coupling:** with the variable set, `WHATSAPP_BRIDGE_URL` must be the identical string `http://<ip>:<port>`; another IP, port, scheme, a trailing slash or a different spelling is a configuration error (exit code 2). Nothing is normalised.
 - **Transport:** unchanged rules (`trust_env=False`, no redirects, bearer header, fixed REST paths, size limits, deadlines, no retries). In addition the HTTP session of every request has a single transport adapter, mounted for the configured base URL only, which re-checks scheme, host and port of each prepared request; any other target fails before a connection is made. No tool takes a host, URL or port.
 - **Bridge:** no change. It binds to the configured `WHATSAPP_BRIDGE_HOST`; `WHATSAPP_SEND_MODE=all` is still refused for a non-loopback bind.
 
 **This is plain HTTP.** The bearer token and all requests and answers (including message texts and recipients) cross the backend network unencrypted. A private address does **not** authenticate the bridge cryptographically: whoever can take over that address or read that network can read the token and impersonate the bridge. The mode is only acceptable on an isolated per-account internal network with exactly the bridge and its MCP server attached, no published ports and no other containers; it is not meant for LAN or host networks. Container hardening such as `cap_drop: ALL` (no `NET_RAW`) reduces but does not rule out network attacks from a compromised container on the same network. Peer authentication (TLS with certificate pinning or mutual TLS) is an open finding for stages 09/10.
 
-Container runtimes (expected behaviour, **not yet tested** — open item for stages 07.4/07.5): a Docker Compose file secret (without Swarm) is a bind mount that keeps the owner and mode of the host file, so the host file must belong to the container's UID (planned: 10001) with mode `0400`/`0600`. Rootless Podman maps the host user to `root` inside the container, so a file owned by the host user appears `root`-owned and is refused; it then needs `podman unshare chown 10001:10001 <file>` or explicit secret `uid`/`gid`/`mode` options. The rules above are not relaxed for any runtime.
+Container runtimes (expected behaviour, **not yet tested** — stage 07.4d; the Compose deployment provisions the host file accordingly, see [Compose deployment](#compose-deployment)): a Docker Compose file secret (without Swarm) is a bind mount that keeps the owner and mode of the host file, so the host file must belong to the container's UID (planned: 10001) with mode `0400`/`0600`. Rootless Podman maps the host user to `root` inside the container, so a file owned by the host user appears `root`-owned and is refused; it then needs `podman unshare chown 10001:10001 <file>` or explicit secret `uid`/`gid`/`mode` options. The rules above are not relaxed for any runtime.
 
 ### Runtime directories and file security
 
@@ -255,7 +255,7 @@ Adjust the path to where Go 1.26.11 or newer is installed. Run `go vet`, `go tes
 
 ### Container images
 
-Two images are built from the same source state with `deploy/build-images.sh` (context: the repository root, filtered by the allowlist in `.dockerignore`). There is no Compose file and no deployment guide yet (stage 07.4); the images are not published.
+Two images are built from the same source state with `deploy/build-images.sh` (context: the repository root, filtered by the allowlist in `.dockerignore`). They are deployed with the [Compose deployment](#compose-deployment); the images are not published.
 
 | Image | Build stage | Runtime base | Contents |
 |---|---|---|---|
@@ -268,7 +268,7 @@ All base images are pinned to multi-arch index digests in the Dockerfiles; `--pl
 - **Defaults (deny by default):** bridge `WHATSAPP_STORE_DIR=/data/session`, `WHATSAPP_MESSAGES_DIR=/data/messages`, `WHATSAPP_MEDIA_UPLOAD_DIR=/data/media/uploads`, `WHATSAPP_MEDIA_DOWNLOAD_DIR=/data/media/downloads`, `WHATSAPP_BRIDGE_TOKEN_FILE=/run/secrets/bridge_token`, `WHATSAPP_SEND_MODE=none`, `WHATSAPP_CHAT_SYNC_MODE=none`, loopback bind. MCP server `WHATSAPP_MESSAGES_DB=/data/messages/messages.db`, `WHATSAPP_MEDIA_UPLOAD_DIR=/data/media/uploads`, `WHATSAPP_BRIDGE_TOKEN_FILE=/run/secrets/bridge_token`, no tool groups (without tool groups the token file is not read, so the server starts without token and bridge). To pass the token as a variable instead, also set `WHATSAPP_BRIDGE_TOKEN_FILE=` (empty). No token, allowlist, session or `VOLUME` is part of an image; runtime directories come from the deployment.
 - **Health check:** the bridge image declares `HEALTHCHECK CMD ["/usr/local/bin/whatsapp-client","healthcheck"]` (interval 30 s, timeout 5 s, start period 90 s, 3 retries). Podman keeps it only in Docker image format, so the script builds with `--format docker`.
 - **MCP over stdio in a container:** start with `-i`. The server ends on stdin EOF, `SIGTERM` and `SIGINT` itself, also as PID 1 (see [MCP server shutdown](#mcp-server-shutdown)); an init process (`--init`, Compose `init: true`) is still required for reaping orphaned processes and signal forwarding. Images built before this change do not contain the lifecycle code (not tested in a container yet, stage 07.4d).
-- **Runtime directory owners:** the bridge refuses directories and token files not owned by its UID. Under rootless Podman a host file appears as `root` inside the container unless the user namespace maps it (e.g. `--userns keep-id:uid=10001,gid=10001`) or it is owned by the mapped UID (`podman unshare chown 10001:10001 …`). Volume initialisation is part of stage 07.4.
+- **Runtime directory owners:** the bridge refuses directories and token files not owned by its UID. Under rootless Podman a host file appears as `root` inside the container unless the user namespace maps it (e.g. `--userns keep-id:uid=10001,gid=10001`) or it is owned by the mapped UID (`podman unshare chown 10001:10001 …`). `deploy/init-account.sh` does this for new, empty resources (see [Compose deployment](#compose-deployment)).
 
 Build (no registry login, no push, never `latest`; images are tagged `localhost/…`):
 
@@ -278,9 +278,131 @@ deploy/build-images.sh --runtime podman --dev      # development build of uncomm
 deploy/build-images.sh --runtime docker --skip-tests
 ```
 
-The script builds the bridge, runs the Python test suite in the MCP `test` target (tagged `localhost/whatsapp-mcp-server-test:<tag>`; the script never deletes images), builds the MCP image, and fails if the build inputs changed in between. Labels: `org.opencontainers.image.{source,revision,version,created,licenses}` plus `ch.klf.whatsapp-mcp.build-kind` (`release`/`dev`) and `ch.klf.whatsapp-mcp.context-sha256` (hash of all build inputs). Development builds carry `revision=<HEAD>-dirty` and are not meant to be published. Build-specific labels are passed with `--label` because buildah reuses a cached `LABEL` step even when its build-arg values changed. Licences: MIT for the project; the bridge binary also contains whatsmeow (MPL-2.0).
+The script builds the bridge, runs the Python test suite in the MCP `test` target (tagged `localhost/whatsapp-mcp-server-test:<tag>`; the script never deletes images), builds the MCP image, and fails if the build inputs changed in between. Labels: `org.opencontainers.image.{source,revision,version,created,licenses}` plus `ch.klf.whatsapp-mcp.build-kind` (`release`/`dev`), `ch.klf.whatsapp-mcp.context-sha256` (hash of all build inputs) and `ch.klf.whatsapp-mcp.policy-version` (from `policySemanticsVersion`). Development builds carry `revision=<HEAD>-dirty` and are not meant to be published. Build-specific labels are passed with `--label` because buildah reuses a cached `LABEL` step even when its build-arg values changed. Licences: MIT for the project; the bridge binary also contains whatsmeow (MPL-2.0).
 
 Reproducibility limits: base images and Python/Go dependencies are pinned, release builds use the commit time for timestamps (`--timestamp` / `SOURCE_DATE_EPOCH`), but the Debian packages (`ffmpeg` and its libraries) are installed from the current archive, so images are not bit-for-bit reproducible. The MCP image is large (about 615 MB, ffmpeg and its libraries about 450 MB). Tested with rootless Podman 4.9.3 (buildah 1.33.7); Docker Engine/BuildKit is not tested yet.
+
+### Compose deployment
+
+> **Status (stage 07.4c):** the files below are implemented and covered by automated tests (strict parser, preflight logic against synthetic inventories, the wrapper scripts with fake tools, and `compose config` with Compose v5.8.1 for two synthetic accounts). **Nothing has been run against a container engine yet:** no image was built for it, no account initialised, no container started. Every runtime statement below marked *untested* is verified in stage 07.4d.
+
+| File | Purpose |
+|---|---|
+| `deploy/compose.yaml` | services `bridge`, `mcp` (profile `mcp`), `bridge-pair` (profile `pairing`); networks, external volumes, token secret |
+| `deploy/compose.secret-bind.yaml` | alternative token mount (read-only bind mount instead of a Compose secret) |
+| `deploy/compose.sh <account> <operation>` | the only supported way to run Compose for an account |
+| `deploy/init-account.sh <account> [--plan]` | explicit one-time account initialisation |
+| `deploy/preflight.py` | validation and wrapper core, Python standard library only (Python ≥ 3.11) |
+| `deploy/account.conf.example` | synthetic example account file |
+| `deploy/tests/` | deployment tests: `python3 -I -B -m unittest discover -s deploy/tests -t deploy` |
+
+**One account = one Compose project `wa-<account>`** with its own account file, project, backend and egress network, bridge IP, volumes (`wa-<account>-session`, `-messages`, `-downloads`), upload directory, token file, send policy, chat policy and MCP tool groups. Nothing is shared between accounts; the preflight refuses overlapping subnets, upload directories and token files.
+
+#### Account file
+
+`${WA_DEPLOY_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/whatsapp-mcp-deploy}/accounts/<account>.conf` — the directories `0700`, the file `0600`, owned by the user running the wrapper, one hard link, no symlink, at most 16 KiB. Real account files are never stored in the repository.
+
+- Account id: 1–32 characters `a-z`, `0-9` and inner hyphens (no leading/trailing hyphen, no dots, slashes, spaces or shell characters); it must equal the file name.
+- Format: one `KEY=VALUE` per line, comments on their own lines. No `export`, quotes, spaces, `$`, backticks, `;`, `|`, `&`, `<`, `>`, parentheses or wildcards; unknown and duplicate keys are errors. The file is **parsed, never sourced or evaluated**; every value is additionally checked against its own rule (paths, image references, CIDRs, choices, lists), so a manipulated file cannot add mounts, commands or resources: the Compose file structure is fixed and only validated values are interpolated.
+
+| Key | Rule (default) |
+|---|---|
+| `ACCOUNT_ID` | required, equals the file name |
+| `RUNTIME` | `podman` (rootless, local; refused when run as root) or `docker` (production); with `docker`, `DOCKER_ENDPOINT=unix:///…` is required (no implicit Docker context, no TCP/SSH endpoint; it must be an existing Unix socket). A rootful Docker socket is accepted only because it is configured explicitly; access to it equals root on the host |
+| `BRIDGE_IMAGE`, `MCP_IMAGE` | `repository:tag` and/or `@sha256:…`, repository names ending in `/whatsapp-bridge` / `/whatsapp-mcp-server`; never `latest`, never implicit |
+| `BRIDGE_IMAGE_ID`, `MCP_IMAGE_ID` | optional pinned image IDs `sha256:…` (recommended for production) |
+| `ALLOW_DEV_IMAGES` | `false`; `true` only for local tests with `--dev` images |
+| `BACKEND_SUBNET`, `BRIDGE_IP`, `EGRESS_SUBNET` | required, see below |
+| `UPLOAD_DIR`, `TOKEN_FILE` | required, normalised absolute paths of `A-Z a-z 0-9 . _ -` components |
+| `SECRET_MOUNT` | `compose-secret` or `bind` |
+| `SEND_MODE`, `SEND_ALLOWLIST` | `none`; `allowlist` with a list; `all` is refused (non-loopback bind) |
+| `CHAT_SYNC_MODE`, `CHAT_ALLOWLIST`, `ALLOW_MONITOR_WRITE` | `none`, empty, `false` |
+| `MCP_TOOL_GROUPS` | empty (no tools) or a subset of `read,send,media,admin` |
+| `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `text` |
+
+Allowlists are never printed: `compose.sh … config` redacts them; error messages name keys, never values.
+
+#### Networks
+
+- **backend** (`wa-<account>-backend`, `internal: true`): bridge with a fixed address and the MCP one-off containers with dynamic addresses. **egress** (`wa-<account>-egress`): the bridge and the pairing service only. The MCP server is never attached to egress. No published ports, no host networking, no shared network namespace, no `container_name`.
+- The bridge binds to its backend address (`WHATSAPP_BRIDGE_HOST=<BRIDGE_IP>`, port 8080), never `0.0.0.0`, so it is not reachable over egress. The MCP server gets `WHATSAPP_BRIDGE_URL=http://<BRIDGE_IP>:8080` and `WHATSAPP_BRIDGE_INTERNAL_HTTP=<BRIDGE_IP>:8080` ([Internal HTTP](#internal-http-between-containers)).
+- **Subnets:** canonical `A.B.C.D/P` only (no leading zeros, octal, hex or short forms; host bits zero), completely inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, prefix **/24 to /28, /28 recommended**: gateway + bridge + up to 12 concurrent MCP containers; /29 would leave only 4 MCP addresses, shorter prefixes only raise the chance of collisions. Backend and egress must not overlap.
+- **Bridge IP:** canonical, inside the backend subnet, not the network, broadcast or gateway address. The gateway is the first host address (the default of Docker and Podman; it is not set explicitly).
+- **Conflict check (read-only, fail closed):** against every network of the engine (`network inspect`), every IPv4 route of the host's network namespace (`ip -j -4 route show table all`, including the local table; default routes are ignored), every other account file and an optional `reserved-networks.conf` (one canonical CIDR per line, e.g. VPN ranges that are not always routed). This account's own networks are recognised only by exact name, Compose project label, account and network labels, subnet and internal flag; a network with the expected name that does not match is never adopted, and a network carrying this account's label under another name is an error. A failed or unparsable inventory denies. Under rootless Podman the container networks live in the rootless network namespace and do not appear as host routes; they are covered by the engine inventory.
+
+#### Volumes, UID mapping and the upload directory
+
+| Mount | bridge | mcp | bridge-pair |
+|---|---|---|---|
+| `wa-<account>-session` → `/data/session` | rw | — | rw |
+| `wa-<account>-messages` → `/data/messages` | rw | **ro** | rw |
+| `wa-<account>-downloads` → `/data/media/downloads` | rw | — | rw |
+| `UPLOAD_DIR` (bind, `create_host_path: false`) → `/data/media/uploads` | rw | rw (temporary audio files) | rw |
+| token → `/run/secrets/bridge_token` | ro | ro | ro |
+
+The volumes are **external**: Compose never creates or removes them (`down -v` cannot delete them), which does not protect against an administrator deleting them directly. `messages.db` keeps the rollback journal (no WAL). The existing local session is not migrated.
+
+Container UID/GID 10001 is **not** host UID 10001 under rootless Podman. `preflight.py` reads the actual mapping (`podman unshare cat /proc/self/{uid,gid}_map`), requires container root to be the current user and 10001 to be mapped (with the default `/etc/subuid` range `100000:65536`: host UID 110000), and checks owners against the mapped IDs. With `RUNTIME=docker` an identity mapping (no `userns-remap`) is assumed and marked unverified.
+
+`UPLOAD_DIR` must be a dedicated directory per account: absolute, no symlink in any component, not `/`, a general system directory, `HOME` or a parent of it, not inside the repository, the deployment configuration or the container storage, not overlapping the token's directory or another account's upload directory; mode `0700`, owned by container UID/GID 10001. All Go and Python file checks stay in place. The host user cannot write into it directly (that would need weaker permissions). **Proposal, not implemented:** an explicit import step that copies one file through the user namespace without following symlinks, e.g. `podman unshare install -m 0600 -o 10001 -g 10001 <file> <UPLOAD_DIR>/`, wrapped as a future `compose.sh <account> import-upload <file>` with the same checks as the upload code.
+
+#### Token
+
+One token file per account, created by the operator (`umask 077; openssl rand -hex 32 > <TOKEN_FILE>`); its directory must be `0700`, owned by the user and dedicated to it: not `/`, `HOME`, a parent of `HOME`, a general system directory, the repository, the deployment configuration or the container storage (so `init-account.sh` can never re-own an unrelated file of the user). It reaches the containers as `/run/secrets/bridge_token` (`WHATSAPP_BRIDGE_TOKEN_FILE`), never as a variable, label, argument or log line. The bridge's token-file checks are unchanged (regular file, no symlink, one hard link, ≤ 1024 bytes, owner = process UID, no group/other bits).
+
+- `SECRET_MOUNT=compose-secret` (default): Compose secret with `uid: 10001`, `gid: 10001`, `mode: 0400`. Whether a runtime applies these fields for a file secret outside Swarm is **untested**; security is therefore not derived from them.
+- The host file itself is provisioned for container UID/GID 10001 and mode `0400` through the actual mapping (init step below), so a plain bind mount already has the required properties inside the container.
+- `SECRET_MOUNT=bind`: `compose.secret-bind.yaml` replaces the secret by a read-only bind mount of the same file (`!reset`, Compose ≥ 2.24.4). Use it if 07.4d shows that the secret fields are not applied or that Compose cannot read the provisioned file.
+
+#### Account initialisation
+
+```bash
+deploy/init-account.sh account-a --plan   # shows the steps, changes nothing
+deploy/init-account.sh account-a          # explicit; never run automatically
+```
+
+All checks run first (account file, other accounts, networks, routes, mapping, upload path, token file, volumes); if any fails, nothing is changed. Then, only for missing resources:
+
+1. `UPLOAD_DIR` is created (`0700`) and handed to container UID/GID 10001.
+2. The operator's token file (owned by the user, `0600`/`0400`, one link) is checked against the bridge's token rules (length, characters, placeholders, variety; the content is never printed) and set to container UID/GID 10001, mode `0400`.
+3. Missing volumes are created with the labels `ch.klf.whatsapp-mcp.account`, `.volume`, `.managed-by=init-account`; each new mountpoint must be an empty directory of container root before it gets owner 10001 and mode `0700`.
+
+Ownership changes run as `podman unshare /usr/bin/python3 -I -c …` on a descriptor opened with `O_NOFOLLOW` and only if device and inode still match the checked path; never recursively, never `chmod 777`, no `sudo`. Existing volumes and directories are verified but **never changed, adopted, overwritten or removed** — a wrong owner on an existing resource is reported and must be fixed by hand. A run on an initialised account needs no steps. If a step fails, the completed steps are listed and left in place (no automatic cleanup).
+
+**Docker (production):** `init-account.sh` changes nothing and prints the administrator steps instead (as root, separate from the non-root operation): create the labelled volumes, `chown 10001:10001` and `chmod 0700` their new mountpoints, `install -d -o 10001 -g 10001 -m 0700 <UPLOAD_DIR>`, `chown 10001:10001` and `chmod 0400` the token file; then `compose.sh <account> validate`. A service user without root cannot `chown`; this procedure is documented only and not tested.
+
+#### Wrapper operations
+
+```bash
+deploy/compose.sh account-a validate       # all preflight checks, changes nothing
+deploy/compose.sh account-a pair           # interactive QR pairing (bridge stopped)
+deploy/compose.sh account-a start-bridge
+deploy/compose.sh account-a status
+deploy/compose.sh account-a run-mcp        # MCP over stdio for one client
+deploy/compose.sh account-a stop-bridge
+deploy/compose.sh account-a config         # resolved configuration, allowlists redacted
+```
+
+Exactly these seven operations and exactly two arguments are accepted, in the shell script and again in `preflight.py`; no Compose argument is passed through. There is no `down`, `rm`, `exec`, `build`, `pull`, `push`, prune or image cleanup. Every Compose call gets:
+
+- the fixed files (`--file compose.yaml` [+ `compose.secret-bind.yaml`]), `--project-name wa-<account>`, `--env-file /dev/null` (a planted `.env` is never read);
+- a clean environment: `PATH`, `HOME`, `LANG`, the validated `WA_*` values, `DOCKER_HOST` and an empty private `DOCKER_CONFIG` — no inherited `COMPOSE_*`, `DOCKER_CONTEXT`, `WHATSAPP_*` or other variables;
+- `DOCKER_HOST`: rootless Podman → `unix://$XDG_RUNTIME_DIR/podman/podman.sock`, which must already be active (`systemctl --user start podman.socket`; the wrapper never starts, stops or enables it and never uses `/run/docker.sock`); Docker → only the configured `DOCKER_ENDPOINT`.
+- `--no-build --pull never` (plus `pull_policy: never`) wherever containers are created. Images are checked first: both present locally, titles, `linux/amd64`, `build-kind` (`dev` only with `ALLOW_DEV_IMAGES=true`), same `revision`, `context-sha256` and `build-kind` for both, `policy-version` label = 2 (added by `build-images.sh`), the revision is a descendant of the minimum source state `754122c` (`git merge-base --is-ancestor`; unknown revisions deny) and, if configured, the pinned image IDs. Labels are not a cryptographic proof; pinned IDs or digests are the stronger binding for production. The check resolves the tag at check time and Compose resolves it again at start: a tag re-pointed in between (time-of-check/time-of-use) is not detected by the wrapper; verify the `ImageID` of started containers or pin image IDs/digests. A rollback to a bridge without the server-side send policy is impossible with these rules.
+
+The Compose client is `WA_DEPLOY_COMPOSE_BIN` (default `~/.local/opt/docker-compose-v5.8.1/docker-compose`; must not be group/other writable; version ≥ 2.24.4). `WA_DEPLOY_<TOOL>_CLI` can point to other `podman`/`docker`/`ip`/`git` programs; these variables exist for tests and are not a security boundary.
+
+**Lifecycle:** `start-bridge`, `stop-bridge` and `pair` take a per-account lock (`flock` in `<config dir>/run/`), which Compose inherits and holds until it ends — for `pair` the whole interactive session. `start-bridge` refuses while any other container of the engine (any project, found via `ps --filter volume=wa-<account>-session`) uses the session volume; `pair` refuses while any container in a state other than `exited`/`stopped`/`dead` uses it (also `created`, `restarting`, `paused`), and needs a terminal. **The lock and these checks only cover operations through the wrapper and the same engine**: a user with direct engine access can still start a second container on the same session, and a start racing a restart of the engine is not excluded. The bridge itself has no session lock (open finding, see AGENTS.md).
+
+**Pairing (`bridge-pair`):** egress only, `tty` and `stdin_open`, logging driver `none` (the QR code is never logged), `restart: "no"`, no health check, send and chat sync `none`, REST API on the container's loopback, the same three volumes and upload directory as the bridge, no MCP tools. Run it only after `init-account.sh`; end it with Ctrl+C once the device is linked (the bridge disconnects without logging out).
+
+**Bridge:** health check as in the image (interval 30 s, timeout 5 s, 3 retries, start period 90 s), `stop_grace_period: 30s` (≥ the bridge's 15 s drain), `restart: unless-stopped`. An unhealthy state is not meant to trigger a restart (Docker and Podman do not restart on health status by default; *untested* here); only an exit of the bridge does. An unpaired bridge without terminal exits at start (`pairing_requires_terminal`, no WhatsApp connection) and is then restarted repeatedly by this policy — pair first.
+
+**MCP server (`mcp`):** `compose run --rm --no-deps --no-TTY --pull never mcp`, i.e. one one-off container per client with stdin open, removed after it ends; `init: true`, `restart: "no"`, `stop_grace_period: 15s`, no sleep process. The service has no `depends_on`: with it, `compose run` without `--no-deps` would start the bridge, possibly an unpaired one. Instead `run-mcp` first requires exactly one running bridge container of the project whose health status is `healthy`, and never starts it. All wrapper diagnostics go to stderr; stdout belongs to the MCP protocol. The MCP lifecycle (EOF, `SIGTERM`, exit codes) is tested locally only; its behaviour behind `compose run`, the init process and the engine's stdin forwarding is **untested**.
+
+**Hardening (both regular services and pairing):** `user: "10001:10001"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `init: true`, not privileged, no added capabilities, devices or engine socket, `/tmp` as tmpfs `rw,nodev,nosuid,noexec` (bridge 16 MiB, MCP 64 MiB). Start values, not yet validated: bridge 384 MiB RAM (no swap), 1 CPU, 128 PIDs, 1024 file descriptors; MCP 512 MiB, 1 CPU, 64 PIDs, 1024 file descriptors; `json-file` logs with 10 MiB × 3 rotation. Whether Podman applies every limit, the log rotation and `noexec` with ffmpeg and the regex worker is **untested**.
+
+**Limits:** the wrapper is no protection against anyone with access to the container engine, the `docker` group or the rootless Podman user — they can start, change or remove anything, including other accounts. The internal HTTP between MCP server and bridge is unencrypted (see above). Network isolation between two accounts' backend networks under Podman (netavark) is untested; Podman has an additional `isolate` network option that is not used here to keep one configuration for both runtimes.
 
 ### Windows Compatibility
 
@@ -606,7 +728,7 @@ Sequence:
 1. **No new tool calls.** Calls that have not started (waiting or arriving later, also requests received just before EOF) are answered with an error *"Not executed: the MCP server is shutting down"* (send tools: *"Not sent …"*). Other requests (`tools/list`, `ping`) are still answered. Registered child processes (regex worker, ffmpeg) are killed immediately; `wait_for_message` returns at its next poll; a send that has not reached `POST /api/send` is not sent.
 2. **Grace period of 7 s** for a running call; its answer is written to stdout.
 3. **Exit code 0** (controlled) when every received request has been answered and written and no call is running. Idle, this takes well under a second.
-4. **Forced exit, code 3**, if a call is still running after 7 s (typically a bridge request that has not answered): the call is answered as interrupted (a send already handed to the bridge: *delivery status unknown*), remaining answers get 1 s, child processes are killed again and reaped (1 s), then the process ends. Total at most about 9 s, below the planned Compose `stop_grace_period` of 15 s. The interrupted thread ends with the process; nothing is resumed or repeated at the next start.
+4. **Forced exit, code 3**, if a call is still running after 7 s (typically a bridge request that has not answered): the call is answered as interrupted (a send already handed to the bridge: *delivery status unknown*), remaining answers get 1 s, child processes are killed again and reaped (1 s), then the process ends. Total at most about 9 s, below the Compose `stop_grace_period` of 15 s of the `mcp` service. The interrupted thread ends with the process; nothing is resumed or repeated at the next start.
 5. **Exit code 1** if stdout or the SDK session failed (answers may be lost); running calls still get the grace period. SDK 1.6.0 ends its session on some invalid client input (e.g. an unknown request method or a request before `initialized`); the server then ends with code 1 instead of hanging (before: traceback on stderr). Code 2 remains the configuration error.
 
 The process always ends with `os._exit` after these steps, because the SDK reads stdin in a worker thread that cannot be interrupted. Before that, child processes are killed (via pidfd, so a reused PID can never be hit; only processes the server registered itself) and reaped, and log handlers are flushed. stdout carries only complete JSON-RPC lines; all shutdown messages go to stderr as log events (`mcp_server_stopping`, `tool_call_refused`, `tool_call_cancelled`, `tool_call_interrupted`, `mcp_child_terminated`, `mcp_shutdown_timeout`, `mcp_transport_failed`, `mcp_server_stopped`) with reason, tool name, counters and exit code only — no recipients, contents, paths or tokens.
