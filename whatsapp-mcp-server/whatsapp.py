@@ -706,7 +706,7 @@ def _send_exception_result(exc: Exception) -> Tuple[bool, str]:
 def _definitely_not_sent(exc: Exception) -> bool:
     # No connection was established, or something other than the bridge's
     # send handler answered (redirect): nothing can have been sent.
-    if isinstance(exc, (requests.ConnectTimeout, bridge_client.BridgeRedirectError)):
+    if isinstance(exc, (requests.ConnectTimeout, bridge_client.BridgeRedirectError, bridge_client.BridgeTargetError)):
         return True
     if isinstance(exc, requests.ConnectionError) and exc.args:
         reason = getattr(exc.args[0], "reason", None)

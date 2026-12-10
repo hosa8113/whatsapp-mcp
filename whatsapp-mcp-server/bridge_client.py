@@ -9,6 +9,12 @@
 - Redirects are never followed, so the header cannot leak to another host.
 - trust_env is disabled: proxy variables and ~/.netrc can neither reroute the
   request nor replace the Authorization header.
+- The session has a single transport adapter, mounted for the configured base
+  URL only, which also re-checks scheme, host and port of every prepared
+  request: no other connection target is possible. The base URL is an IP
+  literal or a configured host name (see config.py); with
+  WHATSAPP_BRIDGE_INTERNAL_HTTP it is always an IPv4 literal, so connecting
+  needs no DNS lookup.
 - Timeouts: requests' "read" timeout limits each wait for data, not the whole
   call. A slowly dripping response could therefore run much longer, so the
   body is read in chunks against a total deadline and a size limit.
@@ -61,6 +67,25 @@ class BridgeResponseTooLarge(requests.RequestException):
     """The bridge response exceeded MAX_RESPONSE_BYTES."""
 
 
+class BridgeTargetError(requests.RequestException):
+    """A request would have gone somewhere other than the configured bridge; nothing was sent."""
+
+
+class _BridgeOnlyAdapter(requests.adapters.HTTPAdapter):
+    """Transport adapter that only connects to the configured bridge endpoint."""
+
+    def __init__(self, base_url: str):
+        super().__init__()
+        target = urllib3.util.parse_url(base_url)
+        self._target = (target.scheme, target.host, target.port)
+
+    def send(self, request, **kwargs):
+        target = urllib3.util.parse_url(request.url)
+        if (target.scheme, target.host, target.port) != self._target or target.auth is not None:
+            raise BridgeTargetError("Request target differs from the configured bridge")
+        return super().send(request, **kwargs)
+
+
 def get_settings() -> BridgeSettings:
     global _settings
     if _settings is None:
@@ -96,6 +121,8 @@ def error_category(exc: BaseException) -> str:
         return "redirect"
     if isinstance(exc, BridgeResponseTooLarge):
         return "response_too_large"
+    if isinstance(exc, BridgeTargetError):
+        return "target_mismatch"
     return "request_error"
 
 
@@ -144,6 +171,8 @@ def request(
     try:
         with requests.Session() as session:
             session.trust_env = False
+            session.adapters.clear()
+            session.mount(settings.base_url + "/", _BridgeOnlyAdapter(settings.base_url))
             response = session.request(
                 method,
                 settings.base_url + path,

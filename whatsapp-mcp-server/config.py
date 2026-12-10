@@ -18,6 +18,7 @@ from typing import Callable, Iterable, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 ENV_BRIDGE_URL = "WHATSAPP_BRIDGE_URL"
+ENV_BRIDGE_INTERNAL_HTTP = "WHATSAPP_BRIDGE_INTERNAL_HTTP"
 ENV_BRIDGE_TOKEN = "WHATSAPP_BRIDGE_TOKEN"
 ENV_BRIDGE_TOKEN_FILE = "WHATSAPP_BRIDGE_TOKEN_FILE"
 ENV_MESSAGES_DB = "WHATSAPP_MESSAGES_DB"
@@ -48,6 +49,17 @@ _CHAT_JID_PATTERN = re.compile(
 )
 
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8080"
+
+# WHATSAPP_BRIDGE_INTERNAL_HTTP permits plain http to exactly one IPv4 endpoint
+# in these networks (not ipaddress.is_private, which also covers loopback,
+# link-local, 0.0.0.0/8, benchmark, documentation and reserved ranges).
+INTERNAL_HTTP_NETWORKS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+# Four decimal octets and a port, ASCII digits only, no leading zeros.
+_INTERNAL_HTTP_PATTERN = re.compile(r"(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}:[1-9][0-9]{0,4}")
 
 # Repository root (parent of whatsapp-mcp-server/), independent of the CWD.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -233,10 +245,55 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def parse_internal_http_endpoint(raw: str) -> Tuple[str, int]:
+    """Validate WHATSAPP_BRIDGE_INTERNAL_HTTP ("A.B.C.D:PORT") and return (ip, port).
+
+    Exactly one canonical IPv4 address (no leading zeros, no octal, hex,
+    integer or short forms) inside INTERNAL_HTTP_NETWORKS and an explicit
+    port 1-65535. No host names, so no DNS lookup is ever needed. The
+    boundary addresses of the three networks are refused as well; the
+    network and broadcast address of the actual container subnet must be
+    refused by the deployment's own checks.
+    """
+    if not isinstance(raw, str) or not _INTERNAL_HTTP_PATTERN.fullmatch(raw):
+        raise ConfigError(f"{ENV_BRIDGE_INTERNAL_HTTP} must be exactly one IPv4 address and port (A.B.C.D:PORT)")
+    host, port_text = raw.split(":")
+    port = int(port_text)
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        raise ConfigError(f"{ENV_BRIDGE_INTERNAL_HTTP} contains an invalid IPv4 address") from None
+    if str(address) != host:
+        raise ConfigError(f"{ENV_BRIDGE_INTERNAL_HTTP} must use the canonical IPv4 form")
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"{ENV_BRIDGE_INTERNAL_HTTP} has an invalid port")
+    network = next((n for n in INTERNAL_HTTP_NETWORKS if address in n), None)
+    if network is None or address in (network.network_address, network.broadcast_address):
+        raise ConfigError(
+            f"{ENV_BRIDGE_INTERNAL_HTTP} must be an address in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16"
+        )
+    return host, port
+
+
 def load_bridge_settings(env: Optional[Mapping[str, str]] = None) -> BridgeSettings:
-    """Load and validate everything needed to call the bridge REST API."""
+    """Load and validate everything needed to call the bridge REST API.
+
+    With WHATSAPP_BRIDGE_INTERNAL_HTTP set, WHATSAPP_BRIDGE_URL must be
+    exactly http://<that endpoint>; nothing is normalised. Otherwise the
+    usual rules apply (https anywhere, http only for loopback).
+    """
     env = os.environ if env is None else env
-    base_url = validate_bridge_url(env.get(ENV_BRIDGE_URL) or DEFAULT_BRIDGE_URL)
+    internal = env.get(ENV_BRIDGE_INTERNAL_HTTP)
+    if internal is not None and internal != "":
+        host, port = parse_internal_http_endpoint(internal)
+        base_url = f"http://{host}:{port}"
+        if env.get(ENV_BRIDGE_URL) != base_url:
+            raise ConfigError(
+                f"{ENV_BRIDGE_URL} must be exactly http://<{ENV_BRIDGE_INTERNAL_HTTP}> "
+                f"when {ENV_BRIDGE_INTERNAL_HTTP} is set"
+            )
+    else:
+        base_url = validate_bridge_url(env.get(ENV_BRIDGE_URL) or DEFAULT_BRIDGE_URL)
     token = load_bridge_token(env)
     return BridgeSettings(base_url=base_url, token=token)
 
