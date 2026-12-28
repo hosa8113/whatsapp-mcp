@@ -4,7 +4,10 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import unittest
+from unittest import mock
 
 import preflight
 from tests.support import MAPPED_GID, MAPPED_UID, REVISION, DeployTestCase, image
@@ -369,6 +372,88 @@ class LifecycleOperationTests(OperationTestCase):
         _, out, _ = self.run_op("status")
         self.assertEqual(out.splitlines(), ["bridge\trunning\thealthy", "mcp\trunning\t-"])
         self.assert_not_started()
+
+
+class MinimumRevisionTests(DeployTestCase):
+    """The minimum source state checked with the real git against the repository
+    (read-only); an unrelated commit lives in a temporary clone."""
+
+    # first commits of stage 07.4f: TTY fix only, then session lock without the
+    # MCP server limit; 6765339 is the last state before 07.4f, cba09074 the
+    # 07.4e release images
+    OLDER = ("629efa8", "b9909ca", "6765339ebcce8f0565fe4cb27ae5c865aa78c7dd",
+             "cba09074e1063bea93c5e734eb9370f48dd34394", "754122c706a7563608cc537d0178c3d29f9d9d73")
+
+    def setUp(self):
+        super().setUp()
+        self.git = shutil.which("git")
+        if not self.git or not (preflight.REPO / ".git").exists():
+            self.skipTest("no git repository with history")
+        self.env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                    "HOME": str(self.root)}
+        self.provision()
+        fake_run = self.host.run
+
+        def run(argv, cfg=None, timeout=60, env=None):
+            if os.path.basename(argv[0]) != "git":
+                return fake_run(argv, cfg, timeout, env)
+            self.host.calls.append(list(argv))
+            r = subprocess.run([self.git, *argv[1:]], env=self.env, capture_output=True, text=True, timeout=60)
+            return r.returncode, r.stdout
+        self.host.run = run
+
+    def full(self, rev, repo=None):
+        r = subprocess.run([self.git, "-C", str(repo or preflight.REPO), "rev-parse", "--verify", rev + "^{commit}"],
+                           env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, rev)
+        return r.stdout.strip()
+
+    def problems_for(self, revision):
+        for key, title in preflight.IMAGE_TITLES.items():
+            self.host.images[self.values[key]] = image(title, **{"org.opencontainers.image.revision": revision})
+        return preflight.image_problems(self.host, self.ctx().cfg)
+
+    def test_minimum_contains_the_required_changes(self):
+        files = subprocess.run([self.git, "-C", str(preflight.REPO), "ls-tree", "-r", "--name-only", preflight.MIN_REVISION],
+                               env=self.env, capture_output=True, text=True, timeout=60, check=True).stdout.split()
+        for name in ("whatsapp-bridge/tty_linux.go", "whatsapp-bridge/sessionlock_linux.go", "whatsapp-bridge/rlimit.go",
+                     "whatsapp-mcp-server/tests/test_open_files_limit.py"):
+            self.assertIn(name, files)
+
+    def test_minimum_and_descendants_accepted(self):
+        for rev in (preflight.MIN_REVISION, self.full("HEAD")):
+            with self.subTest(rev=rev[:12]):
+                self.assertEqual(self.problems_for(rev), [])
+                self.assertEqual(self.problems_for(rev + "-dirty"), [])
+
+    def test_older_revisions_refused(self):
+        for rev in self.OLDER:
+            with self.subTest(rev=rev[:12]):
+                problems = self.problems_for(self.full(rev))
+                self.assertTrue(any("older than the minimum" in p for p in problems), problems)
+
+    def test_unrelated_revision_refused(self):
+        clone = self.root / "clone"
+        subprocess.run([self.git, "clone", "--quiet", "--no-checkout", "--no-hardlinks", str(preflight.REPO), str(clone)],
+                       env=self.env, check=True, capture_output=True, timeout=120)
+        tree = subprocess.run([self.git, "-C", str(clone), "mktree"], input="", env=self.env, capture_output=True,
+                              text=True, check=True, timeout=60).stdout.strip()
+        orphan = subprocess.run([self.git, "-C", str(clone), "commit-tree", tree, "-m", "synthetic orphan"],
+                                env=dict(self.env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid"),
+                                capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+        with mock.patch.object(preflight, "REPO", clone):
+            problems = self.problems_for(orphan)  # known to the repository, not a descendant
+        self.assertTrue(any("older than the minimum" in p for p in problems), problems)
+        problems = self.problems_for("9" * 40)  # unknown to the repository
+        self.assertTrue(any("cannot be verified" in p for p in problems), problems)
+
+    def test_different_revisions_of_bridge_and_mcp_refused(self):
+        self.problems_for(preflight.MIN_REVISION)
+        self.host.images[self.values["MCP_IMAGE"]] = image(
+            "whatsapp-mcp-server", **{"org.opencontainers.image.revision": self.full("HEAD")})
+        problems = preflight.image_problems(self.host, self.ctx().cfg)
+        self.assertTrue(any("same source state (org.opencontainers.image.revision)" in p for p in problems), problems)
 
 
 class ImageTests(DeployTestCase):

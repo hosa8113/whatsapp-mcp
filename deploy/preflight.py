@@ -51,11 +51,13 @@ CONTAINER_GID = 10001
 BRIDGE_PORT = 8080
 # Must match policySemanticsVersion (Go) and POLICY_VERSION (Python).
 POLICY_VERSION = 2
-# Oldest source state that may be deployed with this Compose file: it has
-# WHATSAPP_BRIDGE_INTERNAL_HTTP and the controlled MCP lifecycle (stage
-# 07.4b). Older images are refused; this also excludes any bridge without the
-# server-side send policy (before 8ac88a2).
-MIN_REVISION = "754122c706a7563608cc537d0178c3d29f9d9d73"
+# Oldest source state that may be deployed with this Compose file (stage
+# 07.4f): terminal detection by TCGETS, the bridge-side session lock and
+# WHATSAPP_MAX_OPEN_FILES in bridge and MCP server (4d4bf63). Older images
+# are refused, which also excludes every bridge without the server-side send
+# policy (before 8ac88a2) and without the controlled MCP lifecycle (754122c).
+# Only moves forward.
+MIN_REVISION = "4d4bf6368956c96b449db39f76478e2d0c1fcfbd"
 LABEL = "ch.klf.whatsapp-mcp"
 VOLUME_KINDS = ("session", "messages", "downloads")
 IMAGE_TITLES = {"BRIDGE_IMAGE": "whatsapp-bridge", "MCP_IMAGE": "whatsapp-mcp-server"}
@@ -1042,7 +1044,7 @@ def check_images(host: Host, cfg: AccountConfig) -> Tuple[List[str], Dict[str, s
         else:
             rc, _ = host.run([host.tool("git"), "-C", str(REPO), "merge-base", "--is-ancestor", MIN_REVISION, commit])
             if rc == 1:
-                problems.append("images are older than the minimum released source state")
+                problems.append("images are older than the minimum released source state (or unrelated to it)")
             elif rc != 0:
                 problems.append("image revision cannot be verified against the local repository")
     return problems, ({} if problems else ids)
