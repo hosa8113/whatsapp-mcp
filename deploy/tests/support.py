@@ -11,6 +11,8 @@ import os
 import secrets
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,6 +76,8 @@ class FakeHost(preflight.Host):
         self.git_rc = 0
         self.fail = set()           # command keys that fail
         self.compose_rc = 0
+        self.helper_prefix = None   # Python code run after importing the helper module (error injection, pauses)
+        self.helper_runs = []       # (argv as given, return code, stdout)
 
     # filesystem with owner overrides
     def lstat(self, path):
@@ -95,6 +99,21 @@ class FakeHost(preflight.Host):
         self.execs.append((list(argv), dict(env), list(keep_fds)))
         for fd in keep_fds:  # the real exec hands them to Compose, which ends later
             os.close(fd)
+
+    def run_helper(self, argv, stdin_fd, cfg=None, timeout=600):
+        """The real import helper, without a user namespace: the "podman unshare"
+        prefix is dropped and the target owner is the test user instead of 10001."""
+        argv = list(argv)
+        self.calls.append(argv)
+        i = argv.index("/usr/bin/python3")
+        args = argv[i + 4:-2] + [str(os.getuid()), str(os.getgid())]
+        code = ("import os, sys, time\nsys.path.insert(0, %r)\nimport upload_import\n" % os.path.dirname(argv[i + 3])
+                + (self.helper_prefix or "") + "\nsys.exit(upload_import.helper_main(sys.argv[1:]))\n")
+        r = subprocess.run([sys.executable, "-I", "-B", "-c", code, *args], stdin=stdin_fd, capture_output=True,
+                           timeout=timeout, env={"PATH": "/usr/bin:/bin"})
+        out = r.stdout.decode("ascii", "replace")
+        self.helper_runs.append((argv, r.returncode, out))
+        return r.returncode, out
 
     def _key(self, argv):
         return " ".join(argv[1:3])

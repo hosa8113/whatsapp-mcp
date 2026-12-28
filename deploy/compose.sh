@@ -2,6 +2,7 @@
 # Runs one allowed Compose operation for one WhatsApp account.
 #
 #   deploy/compose.sh <account> <operation>
+#   deploy/compose.sh <account> import-upload <file>
 #
 # Operations:
 #   config        resolved Compose configuration (allowlists redacted)
@@ -13,6 +14,9 @@
 #   run-mcp       MCP server over stdio in a one-off container (needs a
 #                 running, healthy bridge; never starts the bridge)
 #   pair          interactive QR pairing (bridge must be stopped)
+#   import-upload copy exactly one regular file into the account's upload
+#                 directory (no overwrite; prints the path for the MCP tools);
+#                 needs no running container and no engine socket
 #
 # No other operation and no extra Compose argument is accepted: no down, rm,
 # prune, exec, build, pull or push. The account configuration is read from
@@ -22,21 +26,30 @@
 # to the container engine directly.
 set -euo pipefail
 
-usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-[ $# -eq 2 ] || usage
+[ $# -ge 2 ] || usage
 account="$1"
 operation="$2"
+if [ "$operation" = import-upload ]; then
+  [ $# -eq 3 ] || usage
+else
+  [ $# -eq 2 ] || usage
+fi
 if ! [[ "$account" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]]; then
   echo "error: account id must be 1-32 characters: a-z, 0-9 and inner hyphens" >&2
   exit 2
 fi
 case "$operation" in
-  config|validate|status|start-bridge|stop-bridge|run-mcp|pair) ;;
+  config|validate|status|start-bridge|stop-bridge|run-mcp|pair|import-upload) ;;
   *) echo "error: operation not allowed: $operation" >&2; usage ;;
 esac
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 python="$(command -v python3 || true)"
 [ -n "$python" ] || { echo "error: python3 is required" >&2; exit 1; }
+if [ "$operation" = import-upload ]; then
+  # the file name is passed as one argument: never expanded, evaluated or parsed as an option
+  exec "$python" -I "$here/preflight.py" import-upload "$account" "$3"
+fi
 exec "$python" -I "$here/preflight.py" compose "$account" "$operation"

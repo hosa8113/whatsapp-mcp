@@ -7,6 +7,7 @@ own configuration file, networks, volumes, upload directory and token file.
 
   preflight.py compose <account> <operation>   operations: see OPERATIONS
   preflight.py init <account> [--plan]          explicit account initialisation
+  preflight.py import-upload <account> <file>   copy one file into the account's upload directory
 
 Rules:
 - The account file is parsed strictly (KEY=VALUE, known keys, restricted
@@ -29,11 +30,13 @@ container engine directly (see README, "Compose deployment").
 from __future__ import annotations
 
 import fcntl
+import importlib.util
 import ipaddress
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -43,6 +46,23 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
+
+
+def _load_upload_import():
+    """deploy/upload_import.py, loaded by path: with python -I the script
+    directory is not on sys.path, and no other module of that name is used."""
+    path = HERE / "upload_import.py"
+    loaded = sys.modules.get("upload_import")
+    if loaded is not None and Path(getattr(loaded, "__file__", "")).resolve() == path:
+        return loaded
+    spec = importlib.util.spec_from_file_location("upload_import", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["upload_import"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+upload_import = _load_upload_import()
 COMPOSE_FILE = HERE / "compose.yaml"
 SECRET_BIND_FILE = HERE / "compose.secret-bind.yaml"
 
@@ -436,6 +456,42 @@ class Host:
         for fd in keep_fds:
             os.set_inheritable(fd, True)
         os.execve(argv[0], list(argv), env)
+
+    def run_helper(self, argv: Sequence[str], stdin_fd: int, cfg: Optional[AccountConfig] = None,
+                   timeout: float = 600) -> Tuple[int, str]:
+        """Run the upload import helper with the opened source as its stdin.
+
+        The helper runs in its own process group, and SIGTERM, SIGINT and SIGHUP
+        of the wrapper go to the whole group: `podman unshare` does not forward
+        signals (it exits and leaves its child running), so they must reach the
+        helper directly. The wrapper then waits for the helper's answer (it
+        holds the stdout pipe), after its temporary file was removed."""
+        try:
+            proc = subprocess.Popen(list(argv), stdin=stdin_fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    env=self.tool_env(cfg), close_fds=True, start_new_session=True)
+        except OSError:
+            raise DeployError(f"{os.path.basename(argv[0])} could not be run") from None
+
+        def forward(signum, frame):
+            try:
+                os.killpg(proc.pid, signum)
+            except OSError:
+                pass
+        forwarded = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        previous = {sig: signal.signal(sig, forward) for sig in forwarded}
+        try:
+            try:
+                out, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                forward(signal.SIGTERM, None)
+                out, _ = proc.communicate(timeout=60)
+                # a helper that had already published answers with its outcome
+                if out.decode("ascii", "replace").strip() in ("", "interrupted"):
+                    raise DeployError("the import took too long and was stopped; nothing was imported") from None
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        return proc.returncode, out.decode("ascii", "replace")
 
     def tool(self, name: str) -> str:
         override = self.environ.get(f"WA_DEPLOY_{name.upper()}_CLI")
@@ -1403,6 +1459,74 @@ def _check_before_start(ctx: Context, operation: str) -> None:
 
 
 # --------------------------------------------------------------------------
+# Upload import
+# --------------------------------------------------------------------------
+
+def protected_dirs(ctx: Context, others: List[AccountConfig]) -> List[str]:
+    """Directories a file is never imported from."""
+    home = str(ctx.paths.home)
+    data_home = ctx.host.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    dirs = [str(ctx.paths.config_dir), os.path.join(home, ".local", "share", "containers"),
+            os.path.join(data_home, "containers"), str(REPO / "whatsapp-bridge" / "store"),
+            str(REPO / "whatsapp-bridge" / "media"), os.path.join(home, ".ssh"), os.path.join(home, ".gnupg"),
+            *_SYSTEM_TREES]
+    for cfg in (ctx.cfg, *others):
+        dirs += [cfg["UPLOAD_DIR"], os.path.dirname(cfg["TOKEN_FILE"])]
+    return dirs
+
+
+# import-upload: the file is visible under its final name, the import is not confirmed
+PUBLISHED_EXIT = 3
+
+
+def run_import_upload(ctx: Context, source: str) -> int:
+    """Copy one file into the account's upload directory (no engine socket,
+    no container, no session lock; see README, Upload import)."""
+    host, cfg, ui = ctx.host, ctx.cfg, upload_import
+    if cfg.runtime == "docker" and (host.getuid(), host.getgid()) != (CONTAINER_UID, CONTAINER_GID):
+        raise DeployError("import-upload with RUNTIME=docker must run as UID/GID 10001, the owner of UPLOAD_DIR "
+                          "(see README, Upload import); nothing was imported")
+    others = load_other_accounts(host, ctx.paths, cfg.account)
+    mapping = id_mapping(host, cfg)
+    problems = upload_problems(cfg, ctx.paths, others)
+    problem = upload_dir_problem(host, cfg, mapping)
+    if problem:
+        problems.append(problem)
+    require_ok(problems, "import-upload")
+    try:
+        if source.endswith("/"):
+            raise ui.UploadImportError("the source must be a file")
+        name = ui.check_target_name(ui.source_components(source, os.getcwd())[-1])
+        src = ui.open_source(source, host.getuid())
+        try:
+            problem = ui.protected_problem(src, protected_dirs(ctx, others))
+            if problem:
+                raise ui.UploadImportError(problem)
+            if ui.forbidden_content(os.pread(src.fd, 4096, 0)):
+                raise ui.UploadImportError(ui.HELPER_ERRORS["forbidden"])
+            st = host.lstat(cfg["UPLOAD_DIR"])
+            argv = [runtime_cli(host, cfg), "unshare"] if cfg.runtime == "podman" else []
+            argv += ["/usr/bin/python3", "-I", "-B", str(HERE / "upload_import.py"), "helper", cfg["UPLOAD_DIR"],
+                     str(st.st_dev), str(st.st_ino), name]
+            argv += [str(v) for v in (src.dev, src.ino, src.size, src.mtime_ns, src.ctime_ns, ui.MAX_UPLOAD_BYTES,
+                                      CONTAINER_UID, CONTAINER_GID)]
+            rc, out = host.run_helper(argv, src.fd, cfg)
+        finally:
+            src.close()
+    except ui.UploadImportError as exc:
+        raise DeployError(f"{exc}; nothing was imported") from None
+    word = out.strip()
+    if rc == 0 and word == "ok":
+        print(f"{ui.CONTAINER_UPLOAD_DIR}/{name}")
+        return 0
+    if word in ui.PUBLISHED:
+        eprint(f"error: {ui.HELPER_ERRORS[word]}: {ui.CONTAINER_UPLOAD_DIR}/{name} exists; check it before "
+               "importing again (see README, Upload import)")
+        return PUBLISHED_EXIT
+    raise DeployError(ui.HELPER_ERRORS.get(word, "the import helper failed; nothing was imported"))
+
+
+# --------------------------------------------------------------------------
 # Account initialisation
 # --------------------------------------------------------------------------
 
@@ -1601,7 +1725,8 @@ def _run_init_locked(ctx: Context, plan_only: bool) -> int:
 # Entry point
 # --------------------------------------------------------------------------
 
-USAGE = "usage: preflight.py compose <account> <operation> | preflight.py init <account> [--plan]"
+USAGE = ("usage: preflight.py compose <account> <operation> | preflight.py init <account> [--plan] | "
+         "preflight.py import-upload <account> <file>")
 
 
 def main(argv: Sequence[str], host: Optional[Host] = None) -> int:
@@ -1618,6 +1743,10 @@ def main(argv: Sequence[str], host: Optional[Host] = None) -> int:
             check_account_id(argv[1])
             paths = resolve_paths(host)
             return run_init(Context(host, paths, load_account(host, paths, argv[1])), len(argv) == 3)
+        if len(argv) == 3 and argv[0] == "import-upload":
+            check_account_id(argv[1])
+            paths = resolve_paths(host)
+            return run_import_upload(Context(host, paths, load_account(host, paths, argv[1])), argv[2])
         raise UsageError(USAGE)
     except DeployError as exc:
         eprint(f"error: {exc}")
