@@ -16,7 +16,7 @@ Fork lineage: [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) 
 | Deny-by-default chat storage, deny-by-default sending with a recipient allowlist, MCP tool groups | implemented |
 | MCP Streamable HTTP transport | **planned** (stage 08) |
 | Container images (`deploy/Dockerfile.*`, `deploy/build-images.sh`) | implemented |
-| Compose deployment per account (`deploy/compose.yaml`, `compose.sh`, `init-account.sh`, `preflight.py`) | implemented and tested against synthetic inventories and `compose config`; **not yet run against a container engine** (stage 07.4d) |
+| Compose deployment per account (`deploy/compose.yaml`, `compose.sh`, `init-account.sh`, `preflight.py`) | implemented; tested against synthetic inventories, `compose config` and with rootless Podman 4.9.3 + synthetic accounts and a fake bridge (stages 07.4d/07.4e); **Docker Engine untested** (stage 07.8), no real pairing yet (stage 07.5) |
 | Native multi-account support in one bridge | **planned, optional** (stage 14) |
 
 **Risk:** whatsmeow uses the *unofficial* WhatsApp Web multi-device protocol. Accounts can be temporarily or permanently banned, and WhatsApp regularly rejects outdated client versions (`Client outdated (405)`). Use a dedicated test account for experiments.
@@ -98,7 +98,7 @@ Not versioned, never commit: `whatsapp-bridge/store/` (session `whatsapp.db` wit
 13. **Readiness has one source.** `lifecycle` in `readiness.go` decides readiness: REST listening **and** a login confirmed by `events.Connected` for the current socket. An open socket (`IsConnected`) or a stale `IsLoggedIn` alone never means ready; `logged_out` and `stopping` are final. `GET /api/health` is authenticated like every route, reads only the lifecycle (no database, no WhatsApp call) and returns only `live`, `rest`, `whatsapp`, `ready`, `policy_version`.
 14. **Session keys stay out of the messages directory.** With `WHATSAPP_MESSAGES_DIR`, `whatsapp.db` and `messages.db` live in separate, non-nested directories; no code may place session data there or move, copy or overwrite databases automatically. `messages.db` keeps the rollback journal (never switch it to WAL: read-only readers would then need a writable `-shm`).
 15. **MCP server lifecycle.** The server runs through `lifecycle.run_stdio`, never `FastMCP.run()`. Tools are registered only through `ToolRunner.wrap` (worker thread, at most one call at a time, at most `MAX_WAITING_CALLS` waiting; the slot is held until the thread ends). The SDK's stdin reader stays the only stdin reader; relays pass messages on unchanged. Only public SDK interfaces are used; re-review `lifecycle.py` with every SDK upgrade (`SdkCompatibilityTests` pins 1.6.0). Every `POST /api/send` goes through `whatsapp._post_send` (`shutdown.begin_send`), every child process is registered with `shutdown.register_child`. Exit codes: 0 controlled, 1 transport/SDK failure, 2 configuration, 3 forced (grace period exceeded).
-16. **Compose deployment.** Containers of an account are run only through `deploy/compose.sh` (fixed operations, no passthrough, clean environment, `--env-file /dev/null`, `--no-build`/`--pull never`). Account files are parsed by `preflight.py`, never sourced. Inventories are read-only and deny on failure; own networks and volumes are recognised only by exact name and labels and are never adopted, changed or removed when they do not match. Resources are created only by `init-account.sh` (volumes, upload directory, token owner) and by Compose (networks, containers). The MCP service never gets the session volume, egress or a fixed IP; the messages volume stays read-only for it; the bridge never binds to `0.0.0.0`. Keep `compose.yaml`, `preflight.py` and `deploy/tests` consistent; `MIN_REVISION` in `preflight.py` only moves forward.
+16. **Compose deployment.** Containers of an account are run only through `deploy/compose.sh` (fixed operations, no passthrough, clean environment, `--env-file /dev/null`, `--no-build`/`--pull never`). Account files are parsed by `preflight.py`, never sourced. Inventories are read-only and deny on failure; own networks and volumes are recognised only by exact name and labels and are never adopted, changed or removed when they do not match. Resources are created only by `init-account.sh` (backend network without DNS, volumes, upload directory, token owner; serialised host-wide by `run/_init.lock`) and by Compose (egress network, containers). The backend is `external` in Compose and must match exactly (labels, subnet, gateway, internal, IPv6 off, Podman: DNS off and `isolate=true`); a backend with DNS is refused, never migrated. Docker Engine must be ≥ 26.0.0. The MCP service never gets the session volume, egress, DNS (`dns: ["127.0.0.1"]`) or a fixed IP; the messages volume stays read-only for it; the bridge never binds to `0.0.0.0`; IPv6 is disabled in every service. Starts use the verified image IDs, never tags. A container counts as holding the session unless it is `dead` or stopped without an automatic restart (`holds_session`; unknown = held). Keep `compose.yaml`, `preflight.py` and `deploy/tests` consistent; `MIN_REVISION` in `preflight.py` only moves forward.
 
 ## 4. Security mechanisms and their limits
 
@@ -294,6 +294,13 @@ Then: performed work, changed files, test results (actual numbers), security rev
 | Stage | Scope |
 |---|---|
 | 07 | Docker and Docker Compose; several isolated accounts |
+| 07.4e | Container hardening, DNS isolation of the backend (done; `RLIMIT_NOFILE` under rootless Podman BLOCKED, see open findings) |
+| 07.4f | Bridge-side session lock (design below) |
+| 07.4g | Upload import (`compose.sh <account> import-upload <file>`), upload mount `nosuid`/`nodev` |
+| 07.5 | First QR pairing in the container (separately approved) |
+| 07.6 | Multi-account operation |
+| 07.7 | Updates and recovery |
+| 07.8 | Docker Engine acceptance (incl. DNS isolation, ulimits, log rotation) |
 | 08 | MCP Streamable HTTP; MCP SDK and HTTP-stack security updates with full re-audit |
 | 09 | Extended security, rate limiting |
 | 10 | Nginx and deployment |
@@ -301,7 +308,17 @@ Then: performed work, changed files, test results (actual numbers), security rev
 | 12 | Optional Keycloak integration |
 | 13 | Overall acceptance |
 | 14 | Optional native multi-account support |
+| 15 | Optional draft management and scheduled messaging (roadmap only, not implemented; see below) |
 | optional | Server-side per-message approval (`WHATSAPP_SEND_APPROVAL=none\|required` as an independent dimension; bound to account, recipient and content hash; time-limited, single use; independent approval channel that the agent cannot use; same-UID Unix socket is not sufficient) |
+
+Stage 15 (optional, approved as a roadmap item only; containerisation has priority; nothing of it is implemented):
+- MCP tools `create_draft`, `list_drafts`, `get_draft`, `update_draft`, `delete_draft`, `send_draft`; a separate tool group `draft` is a possible approach.
+- A separate persistent draft database per account (not `messages.db`, not the session directory).
+- Drafts can be created and edited independently of the current send permission; creating or editing never sends.
+- `send_draft` and scheduled sends go through the bridge's server-side recipient allowlist at the moment of sending, like every send.
+- Optional scheduled sending with a configurable time zone (default `Europe/Zurich`).
+- Protection against double sending; no uncontrolled retries; an unknown send outcome stays `unknown` (rule 9).
+- No claim of synchronisation with drafts in the native WhatsApp apps.
 
 Binding requirements for stage 07:
 - Build bridge and MCP server images from the same Git commit.
@@ -315,14 +332,24 @@ Binding requirements for stage 07:
 Open findings (not fixed):
 - Python advisories in `mcp`, `starlette`, `anyio`, `h11` (stage 08) and `certifi`, `idna`, `pygments`, `python-dotenv`; assessed as not reachable in local stdio/loopback use, not verified per advisory.
 - `golang.org/x/net` HTTP/2 advisories (P2), not used by the loopback HTTP/1.1 API.
-- MCP lifecycle (stage 07.4b): EOF/`SIGTERM`/`SIGINT` handling is verified with local subprocess tests only, not yet in a container (stage 07.4d). `lifecycle.py` depends on the behaviour of MCP SDK 1.6.0 (stdio transport, session streams); re-review it with the SDK upgrade in stage 08. SDK 1.6.0 ends its session on some invalid client input (unknown request method); the server then exits with code 1.
+- MCP lifecycle: EOF/`SIGTERM`/`SIGINT` handling is verified locally and behind `compose run` with rootless Podman (07.4d/07.4e). `lifecycle.py` depends on the behaviour of MCP SDK 1.6.0 (stdio transport, session streams); re-review it with the SDK upgrade in stage 08. SDK 1.6.0 ends its session on some invalid client input (unknown request method); the server then exits with code 1.
 - Internal HTTP between MCP server and bridge has no peer authentication or encryption (TLS / certificate pinning: stages 09/10).
 - Cause of the `library_log` WARN (`Client/Socket`, on disconnect) and a one-time ERROR (`Client`) after first pairing is unknown because library text is not logged; extending the event mapping is optional.
-- Token-file and runtime-directory ownership in containers: under rootless Podman with the default user namespace, host-owned files appear as `root` and are refused (verified); `--userns keep-id:uid=10001,gid=10001` works (verified). The Compose deployment provisions host files for the mapped UID 10001 instead (`init-account.sh`); whether Compose secrets apply `uid`/`gid`/`mode` and whether Compose can read the provisioned token file are untested (stage 07.4d; fallback `SECRET_MOUNT=bind`). The rules are not relaxed for any runtime.
-- Compose deployment (stage 07.4c): tested only against synthetic inventories and `compose config`; not run against an engine (stage 07.4d): network isolation between accounts, internal network without Internet, fixed bridge IP, limits, log rotation, `noexec` tmpfs with ffmpeg/regex worker, health status, MCP lifecycle behind `compose run`.
-- No session lock in the bridge: `compose.sh` serialises its own lifecycle operations (`flock`) and refuses to start bridge or pairing while another container of the same engine uses the session volume, but a direct `podman`/`docker run` on the same volume, or a race with an engine restart, can still open one session twice. A bridge-side exclusive lock on the session directory would close this (Go change, needs approval).
-- Image tag time-of-check/time-of-use: `preflight.py` checks the image behind a tag, Compose resolves the tag again at start; a re-pointed tag is not detected (pin IDs/digests; passing the verified ID to Compose is a possible follow-up).
-- Upload directory under rootless Podman is owned by the mapped UID 10001; the host user cannot place files there without an import step (proposal: `compose.sh <account> import-upload <file>`, not implemented).
+- Token-file and runtime-directory ownership in containers: under rootless Podman with the default user namespace, host-owned files appear as `root` and are refused (verified); `--userns keep-id:uid=10001,gid=10001` works (verified). The Compose deployment provisions host files for the mapped UID 10001 instead (`init-account.sh`). Compose file secrets outside Swarm ignore `uid`/`gid`/`mode` (removed from `compose.yaml`); both `SECRET_MOUNT` variants were verified with Podman (07.4e). The rules are not relaxed for any runtime.
+- File-descriptor limit (07.4e, FAIL/BLOCKED under rootless Podman): Podman 4.9 drops `ulimits` of containers created through the Docker-compatible API when rootless; bridge and MCP run with nofile 1048576/1048576 instead of 1024. Options: global `default_ulimits` in `containers.conf` (not allowed without approval) or lowering `RLIMIT_NOFILE` at application start (Go/Python change, needs approval). Docker: expected to apply, untested (07.8).
+- Podman log rotation ignores `max-file`: the log is truncated at `max-size` (bounded, older lines lost). Docker untested.
+- DNS isolation is measured with Podman only; Docker's embedded DNS cannot be disabled per network (Engine ≥ 26.0.0 required, `dns: ["127.0.0.1"]` on MCP); measuring it is a deployment gate (07.8). The backend gateway (rootless netns / host) stays reachable from the MCP container: any service listening there on all addresses is exposed.
+- 07.4d test networks `wa-test-0704d-{a,b}-backend` were created by Compose with DNS on and are now refused by the preflight (intended; removal only with approval).
+- No session lock in the bridge: `compose.sh` serialises its own lifecycle operations (`flock`) and refuses to start bridge or pairing while another container of the same engine may hold the session volume (restart policies considered), but a direct `podman`/`docker run` on the same volume, or a race with an engine restart, can still open one session twice. Closed by stage 07.4f (design below; Go change, needs approval).
+- Upload directory under rootless Podman is owned by the mapped UID 10001; the host user cannot place files there without an import step (proposal: `compose.sh <account> import-upload <file>`, stage 07.4g). The upload bind mount has no `nosuid`/`nodev` (Compose cannot set them on binds; a local `bind`-type volume can, 07.4g); mitigated by `no-new-privileges` and `cap_drop: ALL`.
+
+Stage 07.4f design (session lock, not implemented):
+- The bridge takes the lock **before** opening, creating or changing anything in the session directory (`whatsapp.db`), in both pairing and headless mode, identically; on failure it exits with a configuration/runtime error (fail closed), never waits indefinitely and never continues without the lock.
+- Lock file `whatsapp.lock` in the store directory, opened through `os.Root` with `O_RDWR|O_CREATE|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` (mode `0600`), then `flock(LOCK_EX|LOCK_NB)`; `EWOULDBLOCK` → "session in use", exit.
+- After locking: `fstat` checks regular file, owner = current UID, no group/other bits, `nlink == 1`, and that device/inode equal an `lstat` of the path inside the root. This check only proves the state at that moment; it **does not prevent a later swap** of the path (the lock stays on the original inode). The store directory's own checks (`0700`, owner, no symlinks) limit who can swap it.
+- The lock file is never deleted (deleting would let a second process lock a new inode while the first still holds the old one); it is held for the whole process lifetime and released only by process exit.
+- Advisory lock: protects against a second bridge on the same volume (also across containers, as both see the same inode), not against privileged host processes, tools that ignore `flock`, or a **copied** session directory (a copy is a different inode and a different lock; WhatsApp would see two clients with the same keys).
+- Tests: second instance refused without touching `whatsapp.db`, symlink/hard-link/foreign-owner lock files refused, lock released on exit, pair and headless both locked, mutation checks.
 - Container images: base images pinned by digest, but Debian packages (ffmpeg) are not, so builds are not bit-for-bit reproducible. Docker Engine/BuildKit builds are untested.
 - Image scan findings of the stage 07.3 development images (2026-12-07), open and not assessed: govulncheck (bridge binary) 8; osv-scanner bridge image 16 Debian (`glibc`, `openssl`); MCP image 705 Debian (mostly libraries pulled in by `ffmpeg`) and 35 PyPI. No statement on exploitability or reachability is made. A complete assessment of all container and system-package advisories is mandatory before any production deployment: MCP SDK and HTTP stack in stage 08, all other relevant findings (base images, ffmpeg libraries, Go modules) in stage 09.
 
