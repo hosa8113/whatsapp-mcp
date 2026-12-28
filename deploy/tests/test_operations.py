@@ -20,6 +20,16 @@ def container(service, state="running", cid="c1", project="wa-account-a"):
                                                    "com.docker.compose.service": service}}
 
 
+def exited(policy="unless-stopped", status="exited", **state):
+    """Container inspect overrides of an exited container."""
+    return {"State": dict({"Status": status, "Running": False}, **state),
+            "HostConfig": {"RestartPolicy": {"Name": policy, "MaximumRetryCount": 0}}}
+
+
+def stopped_by_user(policy="unless-stopped"):
+    return exited(policy, StoppedByUser=True)
+
+
 class OperationTestCase(DeployTestCase):
     def run_op(self, operation):
         out, err = io.StringIO(), io.StringIO()
@@ -127,6 +137,54 @@ class LifecycleOperationTests(OperationTestCase):
         self.assert_tail(argv, ["up", "--detach", "--no-build", "--pull", "never", "--no-deps", "bridge"])
         self.assertEqual(len(fds), 1)  # the account lock stays held by Compose
         self.assertEqual(self.destructive_calls(), [])
+        self.assert_verified_image_ids(env)
+
+    def assert_verified_image_ids(self, env):
+        """Compose gets the IDs from the verifying inspect, never the tags (no re-resolution)."""
+        for key in ("BRIDGE_IMAGE", "MCP_IMAGE"):
+            self.assertEqual(env[f"WA_{key}"], "sha256:" + self.host.images[self.values[key]]["Id"])
+            self.assertNotIn(self.values[key], env.values())
+
+    def test_tag_moved_after_the_check_is_not_used(self):
+        verified = self.host.images[self.values["BRIDGE_IMAGE"]]["Id"]
+        original = self.host.exec
+
+        def exec_after_retag(argv, env, keep_fds=()):
+            # the tag now points elsewhere; Compose must still get the checked ID
+            self.host.images[self.values["BRIDGE_IMAGE"]] = image("whatsapp-bridge")
+            original(argv, env, keep_fds)
+
+        self.host.exec = exec_after_retag
+        self.run_op("start-bridge")
+        _, env, _ = self.exec_args()
+        self.assertEqual(env["WA_BRIDGE_IMAGE"], "sha256:" + verified)
+
+    def test_tags_only_without_engine_start(self):
+        for op in ("stop-bridge", "config"):
+            with self.subTest(op=op):
+                self.host.execs.clear()
+                self.run_op(op)
+                env = self.host.execs[0][1] if self.host.execs else self.host.envs[-1]
+                self.assertEqual(env["WA_BRIDGE_IMAGE"], self.values["BRIDGE_IMAGE"])
+
+    def test_unexpected_image_id_is_refused(self):
+        for bad in ("", "sha256:" + "A" * 64, "abc", None, 5):
+            with self.subTest(image_id=bad):
+                self.host.images[self.values["BRIDGE_IMAGE"]]["Id"] = bad
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(preflight.DeployError):
+                    self.run_op("start-bridge")
+        self.assert_not_started()
+
+    def test_unverified_images_never_reach_compose(self):
+        ctx = self.ctx()
+        for ids in (None, {}, {"BRIDGE_IMAGE": "sha256:" + "a" * 64}, {"BRIDGE_IMAGE": "x", "MCP_IMAGE": "y"}):
+            with self.subTest(ids=ids):
+                if ids is None:
+                    self.assertEqual(preflight.compose_environment(ctx, "unix:///x")["WA_MCP_IMAGE"],
+                                     self.values["MCP_IMAGE"])
+                    continue
+                with self.assertRaisesRegex(preflight.DeployError, "not verified"):
+                    preflight.compose_environment(ctx, "unix:///x", ids)
 
     def test_start_bridge_refused_while_session_in_use(self):
         self.host.containers[SESSION_FILTER] = [container("bridge-pair")]
@@ -135,6 +193,16 @@ class LifecycleOperationTests(OperationTestCase):
         self.host.containers[SESSION_FILTER] = [container("bridge", project="foreign")]
         with self.assertRaisesRegex(preflight.DeployError, "in use"):
             self.run_op("start-bridge")
+        self.assert_not_started()
+
+    def test_missing_backend_network_is_reported_before_compose(self):
+        self.host.networks = []
+        for op in ("validate", "start-bridge", "pair"):
+            with self.subTest(op=op):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(preflight.DeployError):
+                    preflight.run_compose(self.ctx(), op)
+                self.assertIn("wa-account-a-backend is missing (run init-account.sh", err.getvalue())
         self.assert_not_started()
 
     def test_start_bridge_refused_on_problems(self):
@@ -179,10 +247,12 @@ class LifecycleOperationTests(OperationTestCase):
 
     def test_pair(self):
         self.host.containers[SESSION_FILTER] = [container("bridge", state="exited")]
+        self.host.inspect["c1"] = stopped_by_user()
         self.run_op("pair")
         argv, env, fds = self.exec_args()
         self.assert_tail(argv, ["--profile", "pairing", "run", "--rm", "--no-deps", "--pull", "never", "bridge-pair"])
         self.assertEqual(len(fds), 1)  # lock held during the whole pairing session
+        self.assert_verified_image_ids(env)
 
     def test_pair_refused(self):
         for state in ("running", "restarting", "created", "paused"):
@@ -195,6 +265,82 @@ class LifecycleOperationTests(OperationTestCase):
         with self.assertRaisesRegex(preflight.DeployError, "terminal"):
             self.run_op("pair")
         self.assert_not_started()
+
+    def test_restart_policy_decides_whether_an_exited_container_holds_the_session(self):
+        """Podman never reports "restarting": exited counts unless no automatic restart is possible."""
+        free = {"no policy": exited("no"), "empty policy": exited(""), "stopped by user": stopped_by_user(),
+                "stopped state, no policy": exited("no", status="stopped"),
+                "on-failure stopped by user": stopped_by_user("on-failure")}
+        held = {"unless-stopped": exited(), "always": exited("always"), "on-failure": exited("on-failure"),
+                "always stopped by user": stopped_by_user("always"),
+                "StoppedByUser false": exited(StoppedByUser=False), "StoppedByUser not boolean": exited(StoppedByUser="true"),
+                "stopped state with policy": exited(status="stopped"),
+                "inspect says running": {"State": {"Status": "running", "Running": True},
+                                         "HostConfig": {"RestartPolicy": {"Name": "no"}}},
+                "Running missing": {"State": {"Status": "exited"}, "HostConfig": {"RestartPolicy": {"Name": "no"}}},
+                "policy missing": {"State": {"Status": "exited", "Running": False}, "HostConfig": {"RestartPolicy": None}},
+                "policy name not a string": exited(None),
+                "HostConfig missing": {"State": {"Status": "exited", "Running": False}, "HostConfig": None},
+                "inspect fails": "fail"}
+        for expected, cases in ((True, free), (False, held)):
+            for why, inspect in cases.items():
+                with self.subTest(case=why):
+                    self.host.execs.clear()
+                    self.host.containers[SESSION_FILTER] = [container("bridge", state="exited")]
+                    self.host.inspect["c1"] = inspect
+                    if expected:
+                        self.run_op("pair")
+                        self.assertEqual(len(self.host.execs), 1)
+                    else:
+                        with self.assertRaisesRegex(preflight.DeployError, "in use"):
+                            self.run_op("pair")
+                        self.assertEqual(self.host.execs, [])
+
+    def test_states_without_inspection(self):
+        self.host.inspect["c1"] = stopped_by_user()  # never consulted for these states
+        for state in ("running", "created", "paused", "restarting", "stopping", "removing", "configured",
+                      "initialized", "unknown", "", "Exited ", "weird"):
+            with self.subTest(state=state):
+                self.host.containers[SESSION_FILTER] = [container("bridge-pair", state=state, project="foreign")]
+                with self.assertRaisesRegex(preflight.DeployError, "in use"):
+                    self.run_op("start-bridge")
+        self.host.containers[SESSION_FILTER] = [container("bridge", state="dead", project="foreign")]
+        self.host.inspect["c1"] = "fail"
+        self.run_op("start-bridge")
+        self.assertEqual(len(self.host.execs), 1)
+
+    def test_exited_foreign_container_with_restart_policy_blocks_start_bridge(self):
+        self.host.containers[SESSION_FILTER] = [container("bridge", state="exited", project="wa-other")]
+        self.host.inspect["c1"] = exited()
+        with self.assertRaisesRegex(preflight.DeployError, "in use"):
+            self.run_op("start-bridge")
+        self.host.inspect["c1"] = stopped_by_user()
+        self.run_op("start-bridge")
+        self.assertEqual(len(self.host.execs), 1)
+
+    def test_docker_restart_state(self):
+        self.values.update(RUNTIME="docker", DOCKER_ENDPOINT="unix:///var/run/docker.sock")
+        self.write_config()
+        cfg = self.ctx().cfg
+        c = preflight.Container("c1", "bridge", "wa-account-a", "exited")
+        for inspect, holds in ((exited(Restarting=False), False), (exited("on-failure", Restarting=False), False),
+                               (exited("always", Restarting=False), True), (exited(Restarting=True), True),
+                               (exited(), True), (exited("no"), False), (stopped_by_user("always"), True)):
+            with self.subTest(inspect=inspect):
+                self.host.inspect["c1"] = inspect
+                self.assertEqual(preflight.holds_session(self.host, cfg, c), holds)
+
+    def test_run_mcp_refuses_a_bridge_with_another_image(self):
+        self.host.containers[PROJECT_FILTER] = [container("bridge")]
+        self.host.health = {"c1": "healthy"}
+        for running in ("b" * 64, None, "sha256:" + "B" * 64):
+            with self.subTest(image=running):
+                self.host.inspect["c1"] = {"Image": running}
+                with self.assertRaisesRegex(preflight.DeployError, "verified bridge image"):
+                    self.run_op("run-mcp")
+        self.host.inspect["c1"] = {"Image": "sha256:" + self.host.bridge_image}  # Docker form
+        self.run_op("run-mcp")
+        self.assertEqual(len(self.host.execs), 1)
 
     def test_run_mcp_requires_a_healthy_bridge(self):
         cases = [([], None), ([container("bridge", state="exited")], None),
@@ -282,6 +428,22 @@ class ImageTests(DeployTestCase):
         self.write_config()
         self.assertEqual(self.problems(), [])
 
+    def test_ids_only_for_images_without_problems(self):
+        problems, ids = preflight.check_images(self.host, self.ctx().cfg)
+        self.assertEqual((problems, set(ids)), ([], {"BRIDGE_IMAGE", "MCP_IMAGE"}))
+        self.set_image("MCP_IMAGE", **{"ch.klf.whatsapp-mcp.policy-version": "3"})
+        problems, ids = preflight.check_images(self.host, self.ctx().cfg)
+        self.assertTrue(problems)
+        self.assertEqual(ids, {})  # nothing a caller could start by mistake
+
+    def test_image_id_normalisation(self):
+        hexid = "a" * 64
+        for raw, expected in ((hexid, "sha256:" + hexid), ("sha256:" + hexid, "sha256:" + hexid), ("abc", None),
+                              ("sha256:" + "A" * 64, None), ("sha256:" + hexid + "\n", None), ("", None), (None, None),
+                              (5, None), ("sha512:" + hexid, None)):
+            with self.subTest(raw=raw):
+                self.assertEqual(preflight.normalize_image_id(raw), expected)
+
     def test_pinned_ids(self):
         bridge_id = "sha256:" + self.host.images[self.values["BRIDGE_IMAGE"]]["Id"]
         self.values["BRIDGE_IMAGE_ID"] = bridge_id
@@ -300,15 +462,93 @@ class InitTests(DeployTestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def changes(self):
-        return [c for c in self.host.calls if c[1:3] == ["volume", "create"] or c[1:3] == ["unshare", "/usr/bin/python3"]]
+        return [c for c in self.host.calls if c[1:3] in (["volume", "create"], ["network", "create"],
+                                                          ["unshare", "/usr/bin/python3"])]
 
     def test_plan_changes_nothing(self):
         rc, out, _ = self.init(plan=True)
         self.assertEqual(rc, 0)
         self.assertIn("no changes made", out)
+        self.assertIn("plan: create network wa-account-a-backend (internal, no DNS", out)
         self.assertEqual(self.changes(), [])
+        self.assertEqual(self.host.networks, [])
         self.assertFalse((self.data / "uploads").exists())
         self.assertEqual(self.host.lstat(str(self.token)).st_uid, os.getuid())
+
+    def test_backend_network_is_created_exactly_once(self):
+        rc, out, err = self.init()
+        self.assertEqual(rc, 0, err)
+        creates = [c for c in self.host.calls if c[1:3] == ["network", "create"]]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0][3:], [
+            "--driver", "bridge", "--internal", "--disable-dns", "--subnet", "172.31.250.0/28",
+            "--gateway", "172.31.250.1", "--opt", "isolate=true",
+            "--label", "ch.klf.whatsapp-mcp.account=account-a", "--label", "ch.klf.whatsapp-mcp.managed-by=init-account",
+            "--label", "ch.klf.whatsapp-mcp.network=backend", "wa-account-a-backend"])
+        self.assertEqual(self.host.networks, [self.own_network("backend")])
+        rc, out, _ = self.init()
+        self.assertEqual((rc, len([c for c in self.host.calls if c[1:3] == ["network", "create"]])), (0, 1))
+        self.assertIn("already initialised", out)
+
+    def test_network_created_with_other_properties_is_reported_not_removed(self):
+        self.host.network_create_hook = lambda item: item.update(dns_enabled=True)
+        rc, _, err = self.init()
+        self.assertEqual(rc, 1)
+        self.assertIn("does not have the expected properties", err)
+        self.assertEqual(len(self.host.networks), 1)
+        self.assertEqual(self.destructive_calls(), [])
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["volume", "create"]])  # stopped at the first step
+
+    def test_final_check_catches_a_network_changed_after_creation(self):
+        original = self.host._runtime
+        created = []
+
+        def runtime(args):
+            if args[:2] == ["network", "create"]:
+                created.append(True)
+            rc, out = original(args)
+            if args[:2] == ["network", "inspect"] and created and len(created) > 1:
+                return rc, json.dumps([dict(n, dns_enabled=True) for n in json.loads(out)])
+            if args[:2] == ["network", "inspect"] and created:
+                created.append(True)  # the creation check sees the right network, later inspects do not
+            return rc, out
+
+        self.host._runtime = runtime
+        rc, _, err = self.init()
+        self.assertIsInstance(rc, preflight.DeployError)
+        self.assertIn("missing or does not match", err)
+
+    def test_existing_backend_with_dns_blocks_init_before_any_change(self):
+        self.host.networks = [self.own_network("backend", dns_enabled=True, labels={
+            "com.docker.compose.project": "wa-account-a", "ch.klf.whatsapp-mcp.account": "account-a",
+            "ch.klf.whatsapp-mcp.network": "backend"})]
+        rc, _, err = self.init()
+        self.assertIsInstance(rc, preflight.DeployError)
+        self.assertIn("never adopted, changed or removed", err)
+        self.assertEqual(self.changes(), [])
+
+    def test_failed_network_create_is_not_retried_or_cleaned_up(self):
+        self.host.fail = {"network create"}
+        rc, _, err = self.init()
+        self.assertEqual(rc, 1)
+        self.assertIn("could not be created", err)
+        self.assertEqual(self.destructive_calls(), [])
+
+    def test_one_initialisation_at_a_time(self):
+        held = preflight.AccountLock(self.ctx(), "_init", "busy")
+        self.addCleanup(os.close, held.fd)
+        rc, _, _ = self.init()
+        self.assertIsInstance(rc, preflight.DeployError)
+        self.assertIn("another account initialisation", str(rc))
+        self.assertEqual(self.host.calls, [])
+
+    def test_account_named_init_does_not_collide_with_the_init_lock(self):
+        (self.config_dir / "accounts" / "account-a.conf").unlink()
+        self.account = "init"
+        self.values["ACCOUNT_ID"] = "init"
+        self.write_config()
+        rc, out, err = self.init(plan=True)
+        self.assertEqual(rc, 0, err)
 
     def test_init_creates_missing_resources_and_is_idempotent(self):
         rc, out, err = self.init()
@@ -413,6 +653,8 @@ class InitTests(DeployTestCase):
         rc, out, _ = self.init()
         self.assertEqual(rc, 0)
         self.assertIn("makes no changes", out)
+        self.assertIn("docker network create --driver bridge --internal --subnet 172.31.250.0/28 "
+                      "--gateway 172.31.250.1", out)
         self.assertEqual(self.host.calls, [])
 
 

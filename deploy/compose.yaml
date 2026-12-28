@@ -11,7 +11,10 @@
 #   bridge-pair  interactive QR pairing; egress only; profile "pairing"
 #
 # No build:, no published ports, no host networking, no container_name.
-# Volumes are external and created only by deploy/init-account.sh.
+# Volumes and the backend network are external and created only by
+# deploy/init-account.sh (Compose cannot create a Podman network without DNS).
+# WA_BRIDGE_IMAGE and WA_MCP_IMAGE are the image IDs verified by the wrapper
+# (sha256:...), not the configured tags.
 
 name: wa-${WA_ACCOUNT_ID:?}
 
@@ -23,13 +26,27 @@ x-hardening: &hardening
   init: true
   privileged: false
   pull_policy: never
+  # No IPv6, not even link-local: the networks are IPv4-only, and a link-local
+  # address would reach the gateway and the other containers of the network.
+  sysctls:
+    net.ipv6.conf.all.disable_ipv6: 1
+    net.ipv6.conf.default.disable_ipv6: 1
 
+# Rootless Podman adds writable /run and /var/tmp to a read-only container;
+# these entries replace them (not writable for UID 10001, 1 MiB, noexec).
+x-tmpfs-run: &tmpfs-run /run:rw,nodev,nosuid,noexec,size=1m,mode=0755
+x-tmpfs-var-tmp: &tmpfs-var-tmp /var/tmp:rw,nodev,nosuid,noexec,size=1m,mode=0755
+
+# Docker keeps max-file rotated files; Podman ignores max-file and truncates
+# the log when it reaches max-size (no archived files).
 x-logging: &logging
   driver: json-file
   options:
     max-size: "10m"
     max-file: "3"
 
+# ulimits: applied by Docker; rootless Podman 4.9 drops every ulimit of a
+# container created through the Docker-compatible API (README, Limits).
 x-bridge-limits: &bridge-limits
   cpus: 1.0
   mem_limit: 384m
@@ -38,12 +55,11 @@ x-bridge-limits: &bridge-limits
   ulimits:
     nofile: {soft: 1024, hard: 1024}
 
+# Owner and mode come only from the host file (deploy/init-account.sh); Compose
+# ignores uid/gid/mode of file secrets outside Swarm, so none are set here.
 x-token-secret: &token-secret
   - source: bridge_token
     target: bridge_token
-    uid: "10001"
-    gid: "10001"
-    mode: 0400
 
 x-bridge-volumes: &bridge-volumes
   - type: volume
@@ -70,6 +86,8 @@ services:
       ch.klf.whatsapp-mcp.role: bridge
     tmpfs:
       - /tmp:rw,nodev,nosuid,noexec,size=16m,mode=1777
+      - *tmpfs-run
+      - *tmpfs-var-tmp
     environment:
       WHATSAPP_BRIDGE_HOST: ${WA_BRIDGE_IP:?}
       WHATSAPP_BRIDGE_PORT: "8080"
@@ -115,6 +133,14 @@ services:
     tty: false
     tmpfs:
       - /tmp:rw,nodev,nosuid,noexec,size=64m,mode=1777
+      - *tmpfs-run
+      - *tmpfs-var-tmp
+    # The MCP server needs no DNS (the bridge URL is an IPv4 address). The
+    # backend has no DNS service; a resolver on the container's own loopback
+    # (where nothing listens) keeps the host's resolvers out of resolv.conf and
+    # makes Docker's embedded DNS resolve upstream only from inside the
+    # container's network namespace (CVE-2024-29018 workaround).
+    dns: ["127.0.0.1"]
     environment:
       WHATSAPP_BRIDGE_URL: http://${WA_BRIDGE_IP:?}:8080
       WHATSAPP_BRIDGE_INTERNAL_HTTP: ${WA_BRIDGE_IP:?}:8080
@@ -163,6 +189,8 @@ services:
     tty: true
     tmpfs:
       - /tmp:rw,nodev,nosuid,noexec,size=16m,mode=1777
+      - *tmpfs-run
+      - *tmpfs-var-tmp
     # Pairing only: nothing is sent or stored, the REST API stays on the
     # container's loopback, and the QR code is never written to a log.
     environment:
@@ -190,18 +218,11 @@ services:
       driver: none
 
 networks:
+  # Internal, IPv4 only, with Podman without DNS service; created and verified
+  # by deploy/init-account.sh and deploy/preflight.py (README, Networks).
   backend:
     name: wa-${WA_ACCOUNT_ID:?}-backend
-    driver: bridge
-    internal: true
-    enable_ipv6: false
-    labels:
-      ch.klf.whatsapp-mcp.account: ${WA_ACCOUNT_ID:?}
-      ch.klf.whatsapp-mcp.network: backend
-    ipam:
-      driver: default
-      config:
-        - subnet: ${WA_BACKEND_SUBNET:?}
+    external: true
   egress:
     name: wa-${WA_ACCOUNT_ID:?}-egress
     driver: bridge

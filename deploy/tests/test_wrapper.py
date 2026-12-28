@@ -113,8 +113,10 @@ class WrapperTests(DeployTestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("plan only: no changes made", out)
         self.assertEqual(out.count("plan: create volume"), 3)
+        self.assertEqual(out.count("plan: create network wa-account-a-backend"), 1)
         calls = [c["argv"][:2] for c in self.tool_calls() if c["tool"] == "podman"]
         self.assertNotIn(["volume", "create"], calls)
+        self.assertNotIn(["network", "create"], calls)
         self.assertFalse(any(a[0] == "unshare" and a[1] != "cat" for a in calls))
         self.assertFalse((self.data / "uploads").exists())
         self.assertNotIn(self.token.read_text().strip(), out + err)

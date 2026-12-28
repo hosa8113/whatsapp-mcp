@@ -20,9 +20,12 @@ ACCOUNT_B = {"ACCOUNT_ID": "account-b", "BACKEND_SUBNET": "172.31.252.0/28", "BR
              "EGRESS_SUBNET": "172.31.253.0/28", "SEND_MODE": "allowlist", "SEND_ALLOWLIST": "10000000001",
              "MCP_TOOL_GROUPS": "read,send"}
 HARDENING = {"user": "10001:10001", "read_only": True, "cap_drop": ["ALL"],
-             "security_opt": ["no-new-privileges:true"], "init": True, "pull_policy": "never"}
+             "security_opt": ["no-new-privileges:true"], "init": True, "pull_policy": "never",
+             # exactly these sysctls, nothing else
+             "sysctls": {"net.ipv6.conf.all.disable_ipv6": "1", "net.ipv6.conf.default.disable_ipv6": "1"}}
 FORBIDDEN_KEYS = ("ports", "build", "container_name", "network_mode", "pid", "ipc", "cap_add", "devices",
-                  "userns_mode", "cgroup_parent", "extra_hosts", "volumes_from", "expose", "sysctls")
+                  "userns_mode", "cgroup_parent", "extra_hosts", "volumes_from", "expose", "shm_size")
+TMPFS_RUN = ["/run:rw,nodev,nosuid,noexec,size=1m,mode=0755", "/var/tmp:rw,nodev,nosuid,noexec,size=1m,mode=0755"]
 
 
 @unittest.skipUnless(HAVE_COMPOSE, "no Compose client")
@@ -59,10 +62,17 @@ class ResolvedComposeTests(DeployTestCase):
                 self.assertFalse(svc.get("privileged"))
                 self.assertEqual(svc["image"], cfg["MCP_IMAGE" if name == "mcp" else "BRIDGE_IMAGE"])
                 tmpfs = svc["tmpfs"]
-                self.assertEqual(len(tmpfs), 1)
+                self.assertEqual(len(tmpfs), 3)
                 self.assertTrue(tmpfs[0].startswith("/tmp:"))
-                for opt in ("nodev", "nosuid", "noexec", "size="):
-                    self.assertIn(opt, tmpfs[0])
+                self.assertEqual(tmpfs[1:], TMPFS_RUN)  # replaces Podman's writable /run and /var/tmp
+                for entry in tmpfs:
+                    opts = entry.split(":", 1)[1].split(",")
+                    for opt in ("nodev", "nosuid", "noexec"):
+                        self.assertIn(opt, opts, entry)
+                    self.assertTrue(any(o.startswith("size=") for o in opts), entry)
+                self.assertEqual(svc.get("dns"), ["127.0.0.1"] if name == "mcp" else None)
+                for secret in svc.get("secrets", []):  # ignored by Compose for file secrets: never pretend
+                    self.assertEqual(set(secret), {"source", "target"})
                 for vol in svc.get("volumes", []):
                     self.assertNotIn(".sock", vol["source"])
                     self.assertNotIn(vol["source"], ("/", str(self.home), str(preflight.REPO)))
@@ -88,8 +98,7 @@ class ResolvedComposeTests(DeployTestCase):
                                               "interval": "30s", "timeout": "5s", "retries": 3, "start_period": "1m30s"})
         self.assertEqual((svc["stop_grace_period"], svc["restart"]), ("30s", "unless-stopped"))
         self.assertEqual((svc["cpus"], int(svc["mem_limit"]), svc["pids_limit"]), (1, 384 * 2**20, 128))
-        self.assertEqual(svc["secrets"], [{"source": "bridge_token", "target": "bridge_token",
-                                           "uid": "10001", "gid": "10001", "mode": "0400"}])
+        self.assertEqual(svc["secrets"], [{"source": "bridge_token", "target": "bridge_token"}])
         self.assertEqual(svc["logging"]["driver"], "json-file")
 
     def test_mcp(self):
@@ -140,8 +149,10 @@ class ResolvedComposeTests(DeployTestCase):
     def test_networks_volumes_secrets(self):
         doc, cfg = self.resolve()
         backend, egress = doc["networks"]["backend"], doc["networks"]["egress"]
-        self.assertEqual((backend["name"], backend["internal"]), ("wa-account-a-backend", True))
-        self.assertEqual(backend["ipam"]["config"], [{"subnet": cfg["BACKEND_SUBNET"]}])
+        # created and verified by init-account/preflight only (internal, no DNS); never by Compose
+        self.assertEqual((backend["name"], backend["external"]), ("wa-account-a-backend", True))
+        self.assertEqual({k: v for k, v in backend.items() if v not in ({}, None)},
+                         {"name": "wa-account-a-backend", "external": True})
         self.assertEqual((egress["name"], egress.get("internal", False)), ("wa-account-a-egress", False))
         self.assertEqual(egress["ipam"]["config"], [{"subnet": cfg["EGRESS_SUBNET"]}])
         for kind in preflight.VOLUME_KINDS:
@@ -158,7 +169,7 @@ class ResolvedComposeTests(DeployTestCase):
         self.assertNotEqual(a["secrets"]["bridge_token"]["file"], b["secrets"]["bridge_token"]["file"])
         upload = lambda doc: {v["source"] for s in doc["services"].values() for v in s["volumes"] if v["type"] == "bind"}  # noqa: E731
         self.assertFalse(upload(a) & upload(b))
-        self.assertNotEqual(a["networks"]["backend"]["ipam"], b["networks"]["backend"]["ipam"])
+        self.assertNotEqual(a["networks"]["egress"]["ipam"], b["networks"]["egress"]["ipam"])
         self.assertEqual(b["services"]["bridge"]["environment"]["WHATSAPP_SEND_MODE"], "allowlist")
         for doc in (a, b):
             self.assertFalse(doc["services"]["mcp"]["networks"]["backend"])

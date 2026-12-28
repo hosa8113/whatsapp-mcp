@@ -67,6 +67,10 @@ class FakeHost(preflight.Host):
         self.images = {}            # ref -> inspect item
         self.containers = {}        # filter -> ps items
         self.health = {}            # id -> status
+        self.inspect = {}           # id -> container inspect item (State/HostConfig/Image) overrides
+        self.bridge_image = None    # Image of an inspected container unless overridden
+        self.engine_version = "27.5.1"
+        self.network_create_hook = None  # changes the network item that "network create" adds
         self.git_rc = 0
         self.fail = set()           # command keys that fail
         self.compose_rc = 0
@@ -124,6 +128,12 @@ class FakeHost(preflight.Host):
             return 0, "".join(n["name"] + "\n" for n in self.networks)
         if args[:2] == ["network", "inspect"]:
             return 0, json.dumps([n for n in self.networks if n["name"] in args[2:]])
+        if args[:2] == ["network", "create"]:
+            return self._network_create(args[2:])
+        if args[:1] == ["version"]:
+            return 0, self.engine_version + "\n"
+        if args == ["--version"]:
+            return 0, "Docker version %s, build synthetic\n" % self.engine_version
         if args[:2] == ["volume", "ls"]:
             return 0, "".join(n + "\n" for n in self.volumes)
         if args[:2] == ["volume", "inspect"]:
@@ -141,8 +151,47 @@ class FakeHost(preflight.Host):
             return 0, json.dumps(self.containers.get(args[args.index("--filter") + 1], []))
         if args[0] == "inspect":
             cid = args[-1]
-            return 0, json.dumps([{"State": {"Health": {"Status": self.health.get(cid, "starting")}}}])
+            if self.inspect.get(cid) == "fail":
+                return 1, ""
+            item = {"State": {"Health": {"Status": self.health.get(cid, "starting")}, "Status": "running",
+                              "Running": True},
+                    "HostConfig": {"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}},
+                    "Image": self.bridge_image}
+            for key, value in self.inspect.get(cid, {}).items():
+                item[key] = dict(item[key], **value) if isinstance(value, dict) and key in item else value
+            return 0, json.dumps([item])
         raise AssertionError(f"unexpected runtime command: {args[:3]}")
+
+    def _network_create(self, args):
+        """podman network create: options as preflight passes them, then the name."""
+        name, opts, labels = args[-1], {}, {}
+        i = 0
+        while i < len(args) - 1:
+            flag = args[i]
+            if flag in ("--internal", "--disable-dns"):
+                opts[flag] = True
+                i += 1
+                continue
+            value = args[i + 1]
+            if flag == "--label":
+                key, _, val = value.partition("=")
+                labels[key] = val
+            elif flag == "--opt":
+                key, _, val = value.partition("=")
+                opts.setdefault("options", {})[key] = val
+            else:
+                opts[flag] = value
+            i += 2
+        if any(n["name"] == name for n in self.networks):
+            return 1, ""
+        item = {"name": name, "driver": opts.get("--driver", "bridge"),
+                "subnets": [{"subnet": opts["--subnet"], "gateway": opts.get("--gateway")}],
+                "ipv6_enabled": False, "internal": bool(opts.get("--internal")),
+                "dns_enabled": not opts.get("--disable-dns"), "options": opts.get("options", {}), "labels": labels}
+        if self.network_create_hook:
+            self.network_create_hook(item)
+        self.networks.append(item)
+        return 0, ""
 
     def _compose(self, argv):
         if argv[1:] == ["version", "--short"]:
@@ -219,12 +268,23 @@ class DeployTestCase(unittest.TestCase):
                 "ch.klf.whatsapp-mcp.managed-by": "init-account"})
         self.host.images = {self.values["BRIDGE_IMAGE"]: image("whatsapp-bridge"),
                             self.values["MCP_IMAGE"]: image("whatsapp-mcp-server")}
+        self.host.bridge_image = self.host.images[self.values["BRIDGE_IMAGE"]]["Id"]
+        self.host.networks = [self.own_network("backend")]
 
     def own_network(self, kind, **changes):
-        net = {"name": f"wa-{self.account}-{kind}", "internal": kind == "backend",
-               "subnets": [{"subnet": self.values["BACKEND_SUBNET" if kind == "backend" else "EGRESS_SUBNET"]}],
-               "labels": {"com.docker.compose.project": f"wa-{self.account}",
-                          "ch.klf.whatsapp-mcp.account": self.account, "ch.klf.whatsapp-mcp.network": kind}}
+        """podman network inspect item: the backend as init creates it, the egress as Compose does."""
+        subnet = self.values["BACKEND_SUBNET" if kind == "backend" else "EGRESS_SUBNET"]
+        if kind == "backend":
+            net = {"name": f"wa-{self.account}-backend", "driver": "bridge", "internal": True, "dns_enabled": False,
+                   "ipv6_enabled": False, "options": {"isolate": "true"},
+                   "subnets": [{"subnet": subnet, "gateway": str(preflight.gateway_of(preflight.parse_subnet("S", subnet)))}],
+                   "labels": {"ch.klf.whatsapp-mcp.account": self.account, "ch.klf.whatsapp-mcp.network": "backend",
+                              "ch.klf.whatsapp-mcp.managed-by": "init-account"}}
+        else:
+            net = {"name": f"wa-{self.account}-egress", "driver": "bridge", "internal": False, "dns_enabled": True,
+                   "ipv6_enabled": False, "options": {"isolate": "true"}, "subnets": [{"subnet": subnet}],
+                   "labels": {"com.docker.compose.project": f"wa-{self.account}",
+                              "ch.klf.whatsapp-mcp.account": self.account, "ch.klf.whatsapp-mcp.network": "egress"}}
         net.update(changes)
         return net
 

@@ -16,8 +16,10 @@ Rules:
   file, no build, no pull, no arbitrary Compose arguments.
 - Every inventory (networks, routes, volumes, containers, images) is read-only;
   a failed or ambiguous inventory denies. Resources are created only by the
-  init command (volumes, the upload directory) and by Compose itself
-  (networks, containers). Nothing is ever deleted, pruned or adopted.
+  init command (backend network, volumes, the upload directory) and by Compose
+  itself (egress network, containers). Nothing is ever deleted, pruned or
+  adopted.
+- Compose starts the images by the ID verified here, never by the tag.
 - Output never contains token contents, recipients or chat allowlists.
 
 The wrapper is not a security boundary against a user who can talk to the
@@ -63,10 +65,16 @@ IMAGE_TITLES = {"BRIDGE_IMAGE": "whatsapp-bridge", "MCP_IMAGE": "whatsapp-mcp-se
 PREFIX_MIN, PREFIX_MAX = 24, 28
 PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 OPERATIONS = ("config", "validate", "status", "start-bridge", "stop-bridge", "run-mcp", "pair")
-# Container states that do not hold the session open; any other state counts
-# (created and restarting containers are about to run).
-INACTIVE_STATES = frozenset({"exited", "stopped", "dead"})
+# Container states that may not hold the session open; exited and stopped
+# containers are checked further (restart policy, see holds_session). Any other
+# or unknown state counts (created and restarting containers are about to run).
+STOPPED_STATES = frozenset({"exited", "stopped"})
+DEAD_STATES = frozenset({"dead"})
 ENGINE_OPERATIONS = ("status", "start-bridge", "stop-bridge", "run-mcp", "pair")
+IMAGE_OPERATIONS = ("start-bridge", "run-mcp", "pair")
+# Docker Engine before 26.0.0 (25.0.5, 23.0.11) forwards DNS queries of
+# containers on internal networks to external resolvers (CVE-2024-29018).
+DOCKER_MIN_ENGINE = (26, 0, 0)
 MAX_CONFIG_BYTES = 16 * 1024
 MAX_TOKEN_FILE_BYTES = 1024
 COMPOSE_MIN_VERSION = (2, 24, 4)  # "!reset" in compose.secret-bind.yaml
@@ -553,6 +561,11 @@ class Network:
     subnets: List[ipaddress.IPv4Network]
     labels: Dict[str, str]
     internal: bool
+    gateways: List[Optional[ipaddress.IPv4Address]] = field(default_factory=list)  # per IPv4 subnet
+    dns_enabled: Optional[bool] = None  # None: not reported (Docker) or not a boolean
+    ipv6: Optional[bool] = None
+    driver: str = ""
+    options: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -616,23 +629,34 @@ def list_networks(host: Host, cfg: AccountConfig) -> List[Network]:
         if not isinstance(item, dict):
             raise DeployError("network inspect: unexpected output (inventory failed)")
         if "subnets" in item or "name" in item:  # podman
-            name, raw_subnets = item.get("name"), [s.get("subnet") for s in item.get("subnets") or []]
+            name, entries = item.get("name"), item.get("subnets") or []
+            subnet_key, gateway_key = "subnet", "gateway"
             labels, internal = _labels(item.get("labels")), bool(item.get("internal"))
-        else:  # docker
-            name = item.get("Name")
-            raw_subnets = [c.get("Subnet") for c in ((item.get("IPAM") or {}).get("Config") or [])]
+            dns, ipv6 = item.get("dns_enabled"), item.get("ipv6_enabled")
+            driver, options = item.get("driver"), item.get("options")
+        else:  # docker: its embedded DNS cannot be switched off (see docker_engine_problem)
+            name, entries = item.get("Name"), (item.get("IPAM") or {}).get("Config") or []
+            subnet_key, gateway_key = "Subnet", "Gateway"
             labels, internal = _labels(item.get("Labels")), bool(item.get("Internal"))
-        if not isinstance(name, str):
+            dns, ipv6 = None, item.get("EnableIPv6")
+            driver, options = item.get("Driver"), item.get("Options")
+        if not isinstance(name, str) or not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             raise DeployError("network inspect: unexpected output (inventory failed)")
-        subnets = []
-        for raw in raw_subnets:
+        subnets, gateways = [], []
+        for entry in entries:
             try:
-                net = ipaddress.ip_network(raw, strict=False)
+                net = ipaddress.ip_network(entry.get(subnet_key), strict=False)
             except (TypeError, ValueError):
                 raise DeployError("network inspect: unexpected subnet (inventory failed)") from None
             if net.version == 4:
                 subnets.append(net)
-        nets.append(Network(name, subnets, labels, internal))
+                try:
+                    gateways.append(ipaddress.IPv4Address(entry.get(gateway_key)))
+                except (TypeError, ValueError):
+                    gateways.append(None)
+        nets.append(Network(name, subnets, labels, internal, gateways,
+                            dns if isinstance(dns, bool) else None, ipv6 if isinstance(ipv6, bool) else None,
+                            driver if isinstance(driver, str) else "", _labels(options)))
     return nets
 
 
@@ -660,21 +684,59 @@ def list_routes(host: Host) -> List[Route]:
     return routes
 
 
-def own_network_ok(net: Network, cfg: AccountConfig, kind: str) -> bool:
+def backend_labels(cfg: AccountConfig) -> Dict[str, str]:
+    return {f"{LABEL}.account": cfg.account, f"{LABEL}.network": "backend", f"{LABEL}.managed-by": "init-account"}
+
+
+def backend_mismatches(net: Network, cfg: AccountConfig) -> List[str]:
+    """Properties in which an existing network named like the backend differs from the one init creates.
+
+    The backend is internal and, with Podman, has no DNS service: Compose cannot
+    switch off aardvark-dns, which resolves external names for every container on
+    the network (stage 07.4d). Docker's embedded DNS cannot be switched off; see
+    docker_engine_problem."""
+    wrong = []
+    if net.labels != backend_labels(cfg):
+        wrong.append("labels")
+    if net.driver != "bridge":
+        wrong.append("driver")
+    if net.subnets != [cfg.backend]:
+        wrong.append("subnet")
+    if net.gateways != [gateway_of(cfg.backend)]:
+        wrong.append("gateway")
+    if net.internal is not True:
+        wrong.append("internal flag")
+    if net.ipv6 is not False:
+        wrong.append("IPv6")
+    if cfg.runtime == "podman":
+        if net.dns_enabled is not False:
+            wrong.append("DNS")
+        if net.options != {"isolate": "true"}:
+            wrong.append("options")
+    return wrong
+
+
+def egress_ok(net: Network, cfg: AccountConfig) -> bool:
     expected = {"com.docker.compose.project": cfg.project, f"{LABEL}.account": cfg.account,
-                f"{LABEL}.network": kind}
-    subnet = cfg.backend if kind == "backend" else cfg.egress
-    return (all(net.labels.get(k) == v for k, v in expected.items()) and net.subnets == [subnet]
-            and net.internal == (kind == "backend"))
+                f"{LABEL}.network": "egress"}
+    return (all(net.labels.get(k) == v for k, v in expected.items()) and net.subnets == [cfg.egress]
+            and not net.internal)
 
 
 def network_problems(cfg: AccountConfig, inv: Inventory) -> List[str]:
     ours = {"BACKEND_SUBNET": cfg.backend, "EGRESS_SUBNET": cfg.egress}
-    own_names = {cfg.network_name("backend"): "backend", cfg.network_name("egress"): "egress"}
     problems, own_subnets = [], []
     for net in inv.networks:
-        if net.name in own_names:
-            if own_network_ok(net, cfg, own_names[net.name]):
+        if net.name == cfg.network_name("backend"):
+            wrong = backend_mismatches(net, cfg)
+            if wrong:
+                problems.append(f"runtime network {net.name} exists but does not match this account "
+                                f"({', '.join(wrong)}); it is never adopted, changed or removed")
+            else:
+                own_subnets.extend(net.subnets)
+            continue
+        if net.name == cfg.network_name("egress"):
+            if egress_ok(net, cfg):
                 own_subnets.extend(net.subnets)
             else:
                 problems.append(f"runtime network {net.name} exists but does not match this account "
@@ -702,6 +764,24 @@ def network_problems(cfg: AccountConfig, inv: Inventory) -> List[str]:
             if subnet.overlaps(net):
                 problems.append(f"{key} overlaps reserved network {net}")
     return problems
+
+
+def backend_missing(cfg: AccountConfig, inv: Inventory) -> bool:
+    return not any(net.name == cfg.network_name("backend") for net in inv.networks)
+
+
+def docker_engine_problem(host: Host, cfg: AccountConfig) -> Optional[str]:
+    """Docker only: an engine that no longer forwards DNS queries from internal networks."""
+    if cfg.runtime != "docker":
+        return None
+    rc, out = host.run([runtime_cli(host, cfg), "version", "--format", "{{.Server.Version}}"], cfg)
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+~][0-9A-Za-z.+~-]*)?", out.strip()) if rc == 0 else None
+    if not m:
+        return "the Docker Engine version cannot be determined"
+    if tuple(int(x) for x in m.groups()) < DOCKER_MIN_ENGINE:
+        return ("Docker Engine older than %d.%d.%d forwards DNS queries from internal networks "
+                "(CVE-2024-29018)" % DOCKER_MIN_ENGINE)
+    return None
 
 
 def upload_problems(cfg: AccountConfig, paths: Paths, others: List[AccountConfig]) -> List[str]:
@@ -894,9 +974,23 @@ def check_token_text(raw: str) -> None:
 # Images
 # --------------------------------------------------------------------------
 
+def normalize_image_id(raw: object) -> Optional[str]:
+    """sha256:<64 hex> from an inspect Id/Image field (Podman omits the prefix); None if unexpected."""
+    if not isinstance(raw, str):
+        return None
+    value = raw if raw.startswith("sha256:") else "sha256:" + raw
+    return value if _IMAGE_ID_RE.fullmatch(value) else None
+
+
 def image_problems(host: Host, cfg: AccountConfig) -> List[str]:
+    return check_images(host, cfg)[0]
+
+
+def check_images(host: Host, cfg: AccountConfig) -> Tuple[List[str], Dict[str, str]]:
+    """Problems and the verified image IDs. Labels and ID come from the same inspect
+    answer; Compose is then given the ID, so a tag moved afterwards is never used."""
     cli = runtime_cli(host, cfg)
-    problems, found = [], {}
+    problems, found, ids = [], {}, {}
     for key in ("BRIDGE_IMAGE", "MCP_IMAGE"):
         rc, out = host.run([cli, "image", "inspect", cfg[key]], cfg)
         if rc != 0:
@@ -908,9 +1002,12 @@ def image_problems(host: Host, cfg: AccountConfig) -> List[str]:
             continue
         item = data[0]
         labels = _labels(item.get("Labels") or (item.get("Config") or {}).get("Labels"))
-        image_id = str(item.get("Id") or "")
-        image_id = image_id if image_id.startswith("sha256:") else "sha256:" + image_id
+        image_id = normalize_image_id(item.get("Id"))
+        if image_id is None:
+            problems.append(f"{key}: unexpected image ID in inspect output")
+            continue
         found[key] = labels
+        ids[key] = image_id
         if labels.get("org.opencontainers.image.title") != IMAGE_TITLES[key]:
             problems.append(f"{key} is not a {IMAGE_TITLES[key]} image")
         if (item.get("Os"), item.get("Architecture")) != ("linux", "amd64"):
@@ -940,7 +1037,7 @@ def image_problems(host: Host, cfg: AccountConfig) -> List[str]:
                 problems.append("images are older than the minimum released source state")
             elif rc != 0:
                 problems.append("image revision cannot be verified against the local repository")
-    return problems
+    return problems, ({} if problems else ids)
 
 
 # --------------------------------------------------------------------------
@@ -979,20 +1076,68 @@ def list_containers(host: Host, cfg: AccountConfig, filter_arg: str) -> List[Con
     return result
 
 
-def session_users(host: Host, cfg: AccountConfig) -> List[Container]:
-    """Every container of this engine that mounts the session volume, from any project."""
-    return [c for c in list_containers(host, cfg, f"volume={cfg.volume_name('session')}")
-            if c.state not in INACTIVE_STATES]
-
-
-def container_health(host: Host, cfg: AccountConfig, cid: str) -> str:
+def inspect_container(host: Host, cfg: AccountConfig, cid: str) -> Optional[dict]:
     rc, out = host.run([runtime_cli(host, cfg), "inspect", "--type", "container", cid], cfg)
     data = _json(out, "inspect") if rc == 0 else None
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        return None
+    return data[0]
+
+
+def holds_session(host: Host, cfg: AccountConfig, c: Container) -> bool:
+    """Whether a container that mounts the session volume may have it open now or soon.
+
+    Podman reports a container with a restart policy as exited (or stopped)
+    between two restarts and never as restarting (stage 07.4d). An exited
+    container therefore counts unless it cannot be restarted automatically: no
+    restart policy, or stopped explicitly (Podman: State.StoppedByUser, set by
+    "podman stop" and by stopping a running container through Compose; Docker:
+    not restarting). "always" always counts: Docker restarts it with the daemon,
+    podman-restart.service at boot, even after an explicit stop. Unknown states
+    and unexpected inspect output count (fail closed)."""
+    if c.state in DEAD_STATES:
+        return False
+    if c.state not in STOPPED_STATES:
+        return True
+    item = inspect_container(host, cfg, c.id)
+    state = item.get("State") if item else None
+    host_config = item.get("HostConfig") if item else None
+    if not isinstance(state, dict) or not isinstance(host_config, dict):
+        return True
+    status = state.get("Status")
+    if not isinstance(status, str) or status.lower() not in STOPPED_STATES or state.get("Running") is not False:
+        return True
+    policy = host_config.get("RestartPolicy")
+    name = policy.get("Name") if isinstance(policy, dict) else None
+    if not isinstance(name, str):
+        return True
+    if name in ("", "no"):
+        return False
+    if name == "always":
+        return True
+    if cfg.runtime == "podman":
+        return state.get("StoppedByUser") is not True
+    return state.get("Restarting") is not False
+
+
+def session_users(host: Host, cfg: AccountConfig) -> List[Container]:
+    """Every container of this engine that mounts the session volume and may hold it, from any project."""
+    return [c for c in list_containers(host, cfg, f"volume={cfg.volume_name('session')}")
+            if holds_session(host, cfg, c)]
+
+
+def container_state(host: Host, cfg: AccountConfig, cid: str) -> Tuple[str, Optional[str]]:
+    """Health status and image ID of a container."""
+    item = inspect_container(host, cfg, cid)
+    if item is None:
         raise DeployError("bridge container cannot be inspected")
-    state = data[0].get("State") or {}
+    state = item.get("State") or {}
     health = state.get("Health") or state.get("Healthcheck") or {}
-    return str(health.get("Status") or "none")
+    return str(health.get("Status") or "none"), normalize_image_id(item.get("Image"))
+
+
+def container_health(host: Host, cfg: AccountConfig, cid: str) -> str:
+    return container_state(host, cfg, cid)[0]
 
 
 # --------------------------------------------------------------------------
@@ -1004,6 +1149,7 @@ class Context:
     host: Host
     paths: Paths
     cfg: AccountConfig
+    image_ids: Dict[str, str] = field(default_factory=dict)  # filled by full_problems when the images pass
 
 
 def full_problems(ctx: Context, *, images: bool = True, volumes: bool = True) -> List[str]:
@@ -1011,6 +1157,12 @@ def full_problems(ctx: Context, *, images: bool = True, volumes: bool = True) ->
     others = load_other_accounts(host, ctx.paths, cfg.account)
     inv = Inventory(list_networks(host, cfg), list_routes(host), others, load_reserved_networks(host, ctx.paths))
     problems = network_problems(cfg, inv) + upload_problems(cfg, ctx.paths, others)
+    if backend_missing(cfg, inv):
+        problems.append(f"network {cfg.network_name('backend')} is missing (run init-account.sh; "
+                        "Compose never creates it)")
+    engine = docker_engine_problem(host, cfg)
+    if engine:
+        problems.append(engine)
     mapping = id_mapping(host, cfg)
     for problem in (upload_dir_problem(host, cfg, mapping), token_file_problem(host, cfg, mapping)):
         if problem:
@@ -1024,7 +1176,8 @@ def full_problems(ctx: Context, *, images: bool = True, volumes: bool = True) ->
             if problem:
                 problems.append(problem)
     if images:
-        problems += image_problems(host, cfg)
+        image_problems_found, ctx.image_ids = check_images(host, cfg)
+        problems += image_problems_found
     return problems
 
 
@@ -1038,16 +1191,17 @@ def require_ok(problems: List[str], what: str) -> None:
 class AccountLock:
     """Serialises lifecycle operations of one account (wrapper only; see README)."""
 
-    def __init__(self, ctx: Context):
+    def __init__(self, ctx: Context, name: Optional[str] = None,
+                 busy: str = "another lifecycle operation of this account is running"):
         run_dir = ctx.paths.run_dir
         _ensure_private_dir(ctx.host, run_dir)
-        self.path = run_dir / f"{ctx.cfg.account}.lock"
+        self.path = run_dir / f"{name or ctx.cfg.account}.lock"
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(self.fd)
-            raise DeployError("another lifecycle operation of this account is running") from None
+            raise DeployError(busy) from None
 
     def release(self) -> None:
         if self.fd >= 0:
@@ -1118,7 +1272,8 @@ def engine_endpoint(host: Host, cfg: AccountConfig, need_engine: bool) -> str:
     return "unix://" + sock
 
 
-def compose_environment(ctx: Context, endpoint: str) -> Dict[str, str]:
+def compose_environment(ctx: Context, endpoint: str, image_ids: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """With image_ids, Compose gets the verified image IDs instead of the configured tags."""
     cfg = ctx.cfg
     docker_config = ctx.paths.run_dir / "docker-config"
     _ensure_private_dir(ctx.host, ctx.paths.run_dir)
@@ -1129,6 +1284,11 @@ def compose_environment(ctx: Context, endpoint: str) -> Dict[str, str]:
                 "TOKEN_FILE", "SEND_MODE", "SEND_ALLOWLIST", "CHAT_SYNC_MODE", "CHAT_ALLOWLIST",
                 "ALLOW_MONITOR_WRITE", "MCP_TOOL_GROUPS", "LOG_LEVEL", "LOG_FORMAT"):
         env[f"WA_{key}"] = cfg[key]
+    if image_ids is not None:
+        for key in ("BRIDGE_IMAGE", "MCP_IMAGE"):
+            if not _IMAGE_ID_RE.fullmatch(image_ids.get(key, "")):
+                raise DeployError("the images were not verified; nothing was started")
+            env[f"WA_{key}"] = image_ids[key]
     env["WA_ACCOUNT_ID"] = cfg.account
     return env
 
@@ -1193,6 +1353,8 @@ def run_compose(ctx: Context, operation: str) -> int:
     lock = AccountLock(ctx) if operation in ("start-bridge", "stop-bridge", "pair") else None
     try:
         _check_before_start(ctx, operation)
+        if operation in IMAGE_OPERATIONS:
+            env = compose_environment(ctx, endpoint, ctx.image_ids)
     except BaseException:
         if lock:
             lock.release()
@@ -1221,9 +1383,13 @@ def _check_before_start(ctx: Context, operation: str) -> None:
         require_ok(full_problems(ctx), "run-mcp")
         bridges = [c for c in list_containers(host, cfg, f"label=com.docker.compose.project={cfg.project}")
                    if c.service == "bridge" and c.state == "running"]
-        if len(bridges) != 1 or container_health(host, cfg, bridges[0].id) != "healthy":
+        health, image = container_state(host, cfg, bridges[0].id) if len(bridges) == 1 else ("none", None)
+        if health != "healthy":
             raise DeployError("the bridge is not running and healthy; the MCP server is not started "
                               "(start-bridge does not pair; see status)")
+        if image is None or image != ctx.image_ids.get("BRIDGE_IMAGE"):
+            raise DeployError("the running bridge does not use the verified bridge image; the MCP server is "
+                              "not started (stop-bridge, then start-bridge)")
 
 
 # --------------------------------------------------------------------------
@@ -1269,6 +1435,13 @@ def plan_init(ctx: Context) -> Tuple[List[Step], List[str]]:
     problems = network_problems(cfg, inv) + upload_problems(cfg, ctx.paths, others)
     mapping = id_mapping(host, cfg)
     steps: List[Step] = []
+
+    # Backend network: created only if missing; an existing one is verified by
+    # network_problems and never changed
+    if backend_missing(cfg, inv):
+        steps.append(Step(f"create network {cfg.network_name('backend')} (internal, no DNS, "
+                          f"{cfg.backend}, gateway {gateway_of(cfg.backend)})",
+                          lambda: create_backend_network(ctx)))
 
     # Upload directory: created only if missing, never changed if present
     upload = cfg["UPLOAD_DIR"]
@@ -1316,6 +1489,22 @@ def plan_init(ctx: Context) -> Tuple[List[Step], List[str]]:
     return steps, problems
 
 
+def create_backend_network(ctx: Context) -> None:
+    host, cfg = ctx.host, ctx.cfg
+    name = cfg.network_name("backend")
+    argv = [runtime_cli(host, cfg), "network", "create", "--driver", "bridge", "--internal", "--disable-dns",
+            "--subnet", str(cfg.backend), "--gateway", str(gateway_of(cfg.backend)), "--opt", "isolate=true"]
+    for key, value in sorted(backend_labels(cfg).items()):
+        argv += ["--label", f"{key}={value}"]
+    rc, _ = host.run(argv + [name], cfg)
+    if rc != 0:
+        raise DeployError(f"network {name} could not be created (it is never overwritten)")
+    nets = [net for net in list_networks(host, cfg) if net.name == name]
+    if len(nets) != 1 or backend_mismatches(nets[0], cfg):
+        raise DeployError(f"new network {name} does not have the expected properties; it is left in place "
+                          "and refused by every operation")
+
+
 def create_volume(ctx: Context, kind: str) -> None:
     host, cfg = ctx.host, ctx.cfg
     name = cfg.volume_name(kind)
@@ -1337,6 +1526,9 @@ def create_volume(ctx: Context, kind: str) -> None:
 DOCKER_ADMIN_STEPS = """\
 RUNTIME=docker: init-account.sh makes no changes. An administrator provisions
 the account once (as root, outside the regular non-root operation):
+  docker network create --driver bridge --internal --subnet {subnet} --gateway {gateway} \\
+         --label {L}.account={a} --label {L}.network=backend \\
+         --label {L}.managed-by=init-account wa-{a}-backend
   docker volume create --label {L}.account={a} --label {L}.volume=<kind> \\
          --label {L}.managed-by=init-account wa-{a}-<kind>   # session, messages, downloads
   chown 10001:10001 <mountpoint of each new, empty volume>; chmod 0700 <mountpoint>
@@ -1347,14 +1539,18 @@ Then run: deploy/compose.sh {a} validate
 
 
 def run_init(ctx: Context, plan_only: bool) -> int:
-    with AccountLock(ctx):
+    # One initialisation at a time on this host: the network and route inventory
+    # stays valid until the backend network is created.
+    # "_init" cannot collide with an account lock ("_" is not allowed in account ids).
+    with AccountLock(ctx, "_init", "another account initialisation is running"), AccountLock(ctx):
         return _run_init_locked(ctx, plan_only)
 
 
 def _run_init_locked(ctx: Context, plan_only: bool) -> int:
     cfg = ctx.cfg
     if cfg.runtime == "docker":
-        print(DOCKER_ADMIN_STEPS.format(L=LABEL, a=cfg.account), end="")
+        print(DOCKER_ADMIN_STEPS.format(L=LABEL, a=cfg.account, subnet=cfg.backend, gateway=gateway_of(cfg.backend)),
+              end="")
         return 0
     steps, problems = plan_init(ctx)
     require_ok(problems, "init")
@@ -1379,12 +1575,15 @@ def _run_init_locked(ctx: Context, plan_only: bool) -> int:
         done.append(step.description)
     mapping = id_mapping(ctx.host, cfg)
     final = [p for p in (upload_dir_problem(ctx.host, cfg, mapping), token_file_problem(ctx.host, cfg, mapping)) if p]
+    backend = [net for net in list_networks(ctx.host, cfg) if net.name == cfg.network_name("backend")]
+    if len(backend) != 1 or backend_mismatches(backend[0], cfg):
+        final.append(f"network {cfg.network_name('backend')} is missing or does not match")
     for kind, vol in list_volumes(ctx.host, cfg).items():
         problem = "volume missing" if vol is None else dir_owner_problem(ctx.host, vol.mountpoint, mapping, vol.name)
         if problem:
             final.append(problem)
     require_ok(final, "init final check")
-    print(f"account {cfg.account}: initialised and verified")
+    print(f"account {cfg.account}: {'initialised and ' if steps else ''}verified")
     return 0
 
 
