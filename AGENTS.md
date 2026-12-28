@@ -245,6 +245,11 @@ Mutation tests are not scripted in the repository. For security-relevant changes
 - Every new security feature needs negative tests (refusal, no side effect, no data in responses/logs) and, where feasible, a mutation check.
 - Report test results exactly as observed; never invent or round up results. Distinguish automated from manual tests.
 - Manual tests against WhatsApp (pairing, sending) require explicit approval for each run (see §10).
+- **Network isolation of bridge tests (binding since stage 07.4f):** Tests that execute the real WhatsApp bridge must use independently enforced and verified network isolation before the bridge starts. Network safety must never depend on the correctness of the application under test, its terminal detection, session lock, configuration validation, or expected early exit. If isolation cannot be established, the test must fail closed without starting the bridge.
+  - In Go tests, `run`/`runBridge` are called only by `isolatedHelper` in `bridge_harness_linux_test.go`, started by `launchIsolated` through `unshare --user --map-root-user --net`; the helper verifies its own network namespace, interfaces, routes and descriptors first. `TestBridgeStartsOnlyThroughIsolatedHelper` rejects any other call. Containers with the real bridge run only with `--network none`.
+  - Mutation tests never start the bridge unisolated: Go mutation runs execute inside an additional outer network namespace (only `lo`), so even a mutated harness or terminal detection cannot reach WhatsApp.
+  - Never relax this automatically when namespaces are unavailable: report BLOCKED instead.
+- **No real WhatsApp connection without explicit approval.** On any violation (connection, pairing, message, production session touched): stop immediately, report the incident (cause, impact, affected tests) and wait for approval.
 
 ## 9. Git conventions
 

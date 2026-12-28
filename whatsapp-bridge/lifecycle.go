@@ -15,11 +15,24 @@ import (
 
 var errPairingTerminal = errors.New("pairing requires an interactive terminal")
 
-// isInteractiveTerminal reports whether f is a character device (a TTY).
-// Redirected output (files, pipes, `docker logs`) is not.
+// isInteractiveTerminal reports whether f is a terminal, asked from the
+// terminal driver (not just a character device: /dev/null is one too).
+// Redirected output (files, pipes, /dev/null, `docker logs`), a closed or
+// invalid descriptor and a failed query are not; pairing then refuses to
+// start instead of contacting WhatsApp.
 func isInteractiveTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	if f == nil {
+		return false
+	}
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return false
+	}
+	terminal := false
+	if err := rc.Control(func(fd uintptr) { terminal = terminalQuery(fd) == nil }); err != nil {
+		return false
+	}
+	return terminal
 }
 
 // qrSource is the part of whatsmeow.Client used for pairing.

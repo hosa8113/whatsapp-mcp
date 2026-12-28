@@ -144,9 +144,7 @@ func TestHealthcheckConfigurationAndUsageErrors(t *testing.T) {
 	if code, out := runHC(t, env2, "--url", "http://192.0.2.1/"); code != 1 || !strings.Contains(out, "usage") {
 		t.Fatalf("arguments accepted: exit %d: %s", code, out)
 	}
-	if code := run([]string{"no-such-command"}); code != 2 {
-		t.Fatalf("unknown subcommand: exit %d", code)
-	}
+	// unknown subcommands: TestRunRejectsUnknownSubcommand (isolated helper)
 }
 
 // stubBridge answers every request with the given handler and counts them.
