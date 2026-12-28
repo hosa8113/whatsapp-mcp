@@ -48,6 +48,10 @@ Fork lineage: [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) 
 │   ├── media_files.go     upload reads via os.Root, download writes, limits, concurrency slots
 │   ├── runtime_dirs.go    runtime directories (incl. optional WHATSAPP_MESSAGES_DIR), private permissions, overlap/symlink/hard-link checks, no-migration guard
 │   ├── fileperm_unix.go / fileperm_other.go   umask, owner and link-count helpers per platform
+│   ├── sessionlock*.go    exclusive session lock (`session.lock`, flock) before any database is opened; Linux only, other platforms refuse
+│   ├── rlimit*.go         WHATSAPP_MAX_OPEN_FILES: lowers and verifies RLIMIT_NOFILE at start (bridge and healthcheck)
+│   ├── tty_linux.go / tty_other.go   real terminal query (TCGETS) for the pairing decision; non-Linux: never a terminal
+│   ├── bridge_harness_linux_test.go  the only way tests run the real bridge: isolated helper in its own network namespace
 │   └── *_test.go          Go tests (synthetic data only)
 ├── whatsapp-mcp-server/               Python 3.11 project managed with uv
 │   ├── main.py            MCP tool functions, TOOL_GROUPS, build_server, effective_groups, stdio entry point
@@ -156,6 +160,7 @@ Configuration comes only from environment variables; nothing is loaded from file
 | `WHATSAPP_MEDIA_UPLOAD_DIR` | both (same directory) | `media/uploads` | |
 | `WHATSAPP_BRIDGE_MAX_REQUEST_BYTES`, `WHATSAPP_MEDIA_MAX_UPLOAD_BYTES`, `WHATSAPP_MEDIA_MAX_DOWNLOAD_BYTES`, `WHATSAPP_MEDIA_MAX_CONCURRENT` | bridge (upload limit also MCP server) | 512 KiB, 64 MiB, 64 MiB, 2 | |
 | `WHATSAPP_LOG_LEVEL`, `WHATSAPP_LOG_FORMAT`, `WHATSAPP_LOG_TIMEZONE` | both | `INFO`, `text`, `Europe/Zurich` | |
+| `WHATSAPP_MAX_OPEN_FILES` | both (and `healthcheck`) | `1024` | `RLIMIT_NOFILE` ceiling (256–65536) each process sets for itself and its children at start; never raises the hard limit (bridge: an inherited soft limit below the configured value is raised to hard-1 by the Go runtime before `main` and is not preserved); invalid value or failure stops the process |
 
 Intended production use: **automatic sending to allowed recipients** (`WHATSAPP_SEND_MODE=allowlist`) without a manual confirmation per message. A server-side per-message approval is an optional future extension, not a requirement.
 
@@ -249,6 +254,7 @@ Mutation tests are not scripted in the repository. For security-relevant changes
   - In Go tests, `run`/`runBridge` are called only by `isolatedHelper` in `bridge_harness_linux_test.go`, started by `launchIsolated` through `unshare --user --map-root-user --net`; the helper verifies its own network namespace, interfaces, routes and descriptors first. `TestBridgeStartsOnlyThroughIsolatedHelper` rejects any other call. Containers with the real bridge run only with `--network none`.
   - Mutation tests never start the bridge unisolated: Go mutation runs execute inside an additional outer network namespace (only `lo`), so even a mutated harness or terminal detection cannot reach WhatsApp.
   - Never relax this automatically when namespaces are unavailable: report BLOCKED instead.
+- **Process limits in tests:** never change real process limits (`RLIMIT_NOFILE`, …) of the test process itself; real `setrlimit` calls run in helper subprocesses (`TestMain` simulates the limit in-process and fails if the real one changed; the Python suite checks it in `tearDownModule`).
 - **No real WhatsApp connection without explicit approval.** On any violation (connection, pairing, message, production session touched): stop immediately, report the incident (cause, impact, affected tests) and wait for approval.
 
 ## 9. Git conventions
@@ -300,7 +306,7 @@ Then: performed work, changed files, test results (actual numbers), security rev
 |---|---|
 | 07 | Docker and Docker Compose; several isolated accounts |
 | 07.4e | Container hardening, DNS isolation of the backend (done; `RLIMIT_NOFILE` under rootless Podman BLOCKED, see open findings) |
-| 07.4f | Bridge-side session lock (design below) |
+| 07.4f | Bridge-side session lock, application-side `RLIMIT_NOFILE`, TTY detection fix, isolated bridge test harness (done) |
 | 07.4g | Upload import (`compose.sh <account> import-upload <file>`), upload mount `nosuid`/`nodev` |
 | 07.5 | First QR pairing in the container (separately approved) |
 | 07.6 | Multi-account operation |
@@ -341,20 +347,21 @@ Open findings (not fixed):
 - Internal HTTP between MCP server and bridge has no peer authentication or encryption (TLS / certificate pinning: stages 09/10).
 - Cause of the `library_log` WARN (`Client/Socket`, on disconnect) and a one-time ERROR (`Client`) after first pairing is unknown because library text is not logged; extending the event mapping is optional.
 - Token-file and runtime-directory ownership in containers: under rootless Podman with the default user namespace, host-owned files appear as `root` and are refused (verified); `--userns keep-id:uid=10001,gid=10001` works (verified). The Compose deployment provisions host files for the mapped UID 10001 instead (`init-account.sh`). Compose file secrets outside Swarm ignore `uid`/`gid`/`mode` (removed from `compose.yaml`); both `SECRET_MOUNT` variants were verified with Podman (07.4e). The rules are not relaxed for any runtime.
-- File-descriptor limit (07.4e, FAIL/BLOCKED under rootless Podman): Podman 4.9 drops `ulimits` of containers created through the Docker-compatible API when rootless; bridge and MCP run with nofile 1048576/1048576 instead of 1024. Options: global `default_ulimits` in `containers.conf` (not allowed without approval) or lowering `RLIMIT_NOFILE` at application start (Go/Python change, needs approval). Docker: expected to apply, untested (07.8).
+- File-descriptor limit: rootless Podman 4.9 drops `ulimits` of containers created through the Docker-compatible API. Since 07.4f the bridge, its `healthcheck` and the MCP server lower `RLIMIT_NOFILE` themselves (`WHATSAPP_MAX_OPEN_FILES`, default 1024; measured 1024/1024 in bridge, MCP server, regex worker and ffmpeg under rootless Podman). Remaining: `podman-init` (PID 1, not our code) keeps 1048576; the Go runtime raises an inherited lower soft limit to hard-1 before `main`, so an inherited soft limit below the configured value is not preserved (the result never exceeds the configured value or the inherited hard limit). Docker `ulimits`: expected to apply, untested (07.8).
 - Podman log rotation ignores `max-file`: the log is truncated at `max-size` (bounded, older lines lost). Docker untested.
 - DNS isolation is measured with Podman only; Docker's embedded DNS cannot be disabled per network (Engine ≥ 26.0.0 required, `dns: ["127.0.0.1"]` on MCP); measuring it is a deployment gate (07.8). The backend gateway (rootless netns / host) stays reachable from the MCP container: any service listening there on all addresses is exposed.
 - 07.4d test networks `wa-test-0704d-{a,b}-backend` were created by Compose with DNS on and are now refused by the preflight (intended; removal only with approval).
-- No session lock in the bridge: `compose.sh` serialises its own lifecycle operations (`flock`) and refuses to start bridge or pairing while another container of the same engine may hold the session volume (restart policies considered), but a direct `podman`/`docker run` on the same volume, or a race with an engine restart, can still open one session twice. Closed by stage 07.4f (design below; Go change, needs approval).
+- Session lock (07.4f): the bridge holds `flock(LOCK_EX|LOCK_NB)` on `session.lock` in `WHATSAPP_STORE_DIR` (README → *Session lock*); `compose.sh` keeps its own checks. Limits: cooperative lock (bridges without it — any build before 07.4f — must never run on the same session), a swap of `session.lock` after locking is not detected, no protection against privileged host processes or copied sessions, no lock across hosts, network filesystems untested. Only Linux is supported; other platforms refuse to start.
+- Incident 2026-12-28 (07.4f): two Go tests started the real bridge unisolated; because `/dev/null` was taken for a terminal, both connected to WhatsApp and began pairing with synthetic temporary sessions (no device linked, no messages, production session untouched). Fixed: real TTY query (`TCGETS`), isolated test harness, binding rule in §8.
 - Upload directory under rootless Podman is owned by the mapped UID 10001; the host user cannot place files there without an import step (proposal: `compose.sh <account> import-upload <file>`, stage 07.4g). The upload bind mount has no `nosuid`/`nodev` (Compose cannot set them on binds; a local `bind`-type volume can, 07.4g); mitigated by `no-new-privileges` and `cap_drop: ALL`.
 
-Stage 07.4f design (session lock, not implemented):
-- The bridge takes the lock **before** opening, creating or changing anything in the session directory (`whatsapp.db`), in both pairing and headless mode, identically; on failure it exits with a configuration/runtime error (fail closed), never waits indefinitely and never continues without the lock.
-- Lock file `whatsapp.lock` in the store directory, opened through `os.Root` with `O_RDWR|O_CREATE|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` (mode `0600`), then `flock(LOCK_EX|LOCK_NB)`; `EWOULDBLOCK` → "session in use", exit.
-- After locking: `fstat` checks regular file, owner = current UID, no group/other bits, `nlink == 1`, and that device/inode equal an `lstat` of the path inside the root. This check only proves the state at that moment; it **does not prevent a later swap** of the path (the lock stays on the original inode). The store directory's own checks (`0700`, owner, no symlinks) limit who can swap it.
-- The lock file is never deleted (deleting would let a second process lock a new inode while the first still holds the old one); it is held for the whole process lifetime and released only by process exit.
-- Advisory lock: protects against a second bridge on the same volume (also across containers, as both see the same inode), not against privileged host processes, tools that ignore `flock`, or a **copied** session directory (a copy is a different inode and a different lock; WhatsApp would see two clients with the same keys).
-- Tests: second instance refused without touching `whatsapp.db`, symlink/hard-link/foreign-owner lock files refused, lock released on exit, pair and headless both locked, mutation checks.
+Stage 07.4g design (`deploy/compose.sh <account> import-upload <file>`, not implemented):
+- Source opened once with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` (no symlink in the last component, a FIFO never blocks); `fstat` on the descriptor: regular file, exactly one link, owned by the operator, size ≤ `WHATSAPP_MEDIA_MAX_UPLOAD_BYTES`; the size limit is enforced again while copying (stop at limit + 1 byte); never a path under the deployment configuration, the session or token directories, the container storage or another account's directories.
+- Target name generated or strictly validated (`[A-Za-z0-9._-]`, no leading dot, length limit, no database/key-looking names, same heuristics as the upload code); never a caller-chosen path or subdirectory.
+- Copy through the user namespace into an exclusive temporary file (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode `0600`, owner container UID/GID 10001) inside `UPLOAD_DIR`, `fsync`, then published with `renameat2(RENAME_NOREPLACE)` or `linkat` + unlink of the temporary name — never overwriting; on any error the temporary file is removed.
+- Same account lock and preflight checks as other operations; no access to session or secret volumes; logs never contain private file names or paths (only size and a generated name).
+- Optional: `nosuid`/`nodev` for the upload directory via a local volume of type `bind` (`o=bind,nosuid,nodev,noexec`) created by `init-account.sh`; existing upload directories are never migrated automatically.
+
 - Container images: base images pinned by digest, but Debian packages (ffmpeg) are not, so builds are not bit-for-bit reproducible. Docker Engine/BuildKit builds are untested.
 - Image scan findings of the stage 07.3 development images (2026-12-07), open and not assessed: govulncheck (bridge binary) 8; osv-scanner bridge image 16 Debian (`glibc`, `openssl`); MCP image 705 Debian (mostly libraries pulled in by `ffmpeg`) and 35 PyPI. No statement on exploitability or reachability is made. A complete assessment of all container and system-package advisories is mandatory before any production deployment: MCP SDK and HTTP stack in stage 08, all other relevant findings (base images, ffmpeg libraries, Go modules) in stage 09.
 
