@@ -38,7 +38,7 @@ func newTestRuntime(t *testing.T, maxMedia int64) *testRuntime {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prep, _, err := prepareRuntimeDirs(dirs)
+	prep, _, err := prepareRuntimeDirsAndFiles(dirs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestExistingInsecurePermissionsAreDetectedAndTightened(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prep, warnings, err := prepareRuntimeDirs(dirs)
+	prep, warnings, err := prepareRuntimeDirsAndFiles(dirs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestSymlinkAsDatabaseRejected(t *testing.T) {
 	dirs, _ := loadRuntimeDirs(envMap(map[string]string{
 		envStoreDir: store, envMediaDownloadDir: filepath.Join(base, "dl"), envMediaUploadDir: filepath.Join(base, "up"),
 	}))
-	if _, _, err := prepareRuntimeDirs(dirs); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, _, err := prepareRuntimeDirsAndFiles(dirs); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("symlinked session database accepted: %v", err)
 	}
 }
@@ -178,7 +178,7 @@ func TestSymlinkedOrHardlinkedRuntimeEntriesRejected(t *testing.T) {
 	dirs, _ := loadRuntimeDirs(envMap(map[string]string{
 		envStoreDir: filepath.Join(base, "store"), envMediaDownloadDir: filepath.Join(base, "dl"), envMediaUploadDir: filepath.Join(base, "up"),
 	}))
-	if _, _, err := prepareRuntimeDirs(dirs); err == nil {
+	if _, _, err := prepareRuntimeDirsAndFiles(dirs); err == nil {
 		t.Fatal("symlinked store directory accepted")
 	}
 
@@ -190,7 +190,7 @@ func TestSymlinkedOrHardlinkedRuntimeEntriesRejected(t *testing.T) {
 	dirs2, _ := loadRuntimeDirs(envMap(map[string]string{
 		envStoreDir: store, envMediaDownloadDir: filepath.Join(base2, "dl"), envMediaUploadDir: filepath.Join(base2, "up"),
 	}))
-	if _, _, err := prepareRuntimeDirs(dirs2); err == nil || !strings.Contains(err.Error(), "hard link") {
+	if _, _, err := prepareRuntimeDirsAndFiles(dirs2); err == nil || !strings.Contains(err.Error(), "hard link") {
 		t.Fatalf("hard-linked database accepted: %v", err)
 	}
 }
@@ -206,7 +206,7 @@ func TestOverlapViaSymlinkedParentRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("string check should pass, real-path check must catch it: %v", err)
 	}
-	if _, _, err := prepareRuntimeDirs(dirs); err == nil || !strings.Contains(err.Error(), "overlap") {
+	if _, _, err := prepareRuntimeDirsAndFiles(dirs); err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("overlap through symlinked parent accepted: %v", err)
 	}
 }

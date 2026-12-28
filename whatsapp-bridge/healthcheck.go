@@ -71,6 +71,10 @@ func runHealthcheck(args []string, getenv func(string) string, out io.Writer) in
 		fmt.Fprintf(out, "healthcheck: configuration error: %v\n", err)
 		return healthExitUnhealthy
 	}
+	if _, _, err := applyOpenFilesLimit(cfg.MaxOpenFiles); err != nil {
+		fmt.Fprintf(out, "healthcheck: failed: %v\n", err)
+		return healthExitUnhealthy
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), healthcheckTimeout)
 	defer cancel()
 	addr, err := healthTarget(ctx, cfg.Host, cfg.Port, systemHealthNet)

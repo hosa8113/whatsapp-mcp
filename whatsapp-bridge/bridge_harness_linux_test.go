@@ -33,6 +33,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -53,6 +54,18 @@ func TestHelperProcess(t *testing.T) {
 		return
 	case "isolated":
 		os.Exit(isolatedHelper())
+	case "hold":
+		holdHelper()
+	case "try":
+		tryHelper()
+	case "rlimit":
+		rlimitHelper()
+	case "rlimit-exec":
+		rlimitExecHelper()
+	case "healthcheck":
+		healthcheckHelper()
+	case "lease":
+		leaseHelper()
 	}
 	os.Exit(12)
 }
@@ -71,6 +84,9 @@ func isolatedHelper() int {
 		probeNetwork()
 		return 0
 	case "bridge":
+		return run(nil)
+	case "bridge-setrlimit-fails":
+		setrlimitNofile = func(uint64, uint64) error { return syscall.EPERM }
 		return run(nil)
 	case "run-args":
 		return run(strings.Fields(os.Getenv("WA_TEST_ARGS")))

@@ -204,8 +204,10 @@ func (p *preparedDirs) messagesRoot() *os.Root {
 
 // prepareRuntimeDirs creates the runtime directories with 0700, verifies
 // owner, type and permissions, tightens permissions of exactly these
-// directories and of the database files (never recursively), and rejects
-// symlinks. Returned warnings contain no paths of personal data.
+// directories (never recursively), rejects symlinks and opens them. It
+// creates or changes no file inside them; the database files follow in
+// prepareDatabaseFiles, after the session lock. Returned warnings contain no
+// paths of personal data.
 func prepareRuntimeDirs(d RuntimeDirs) (*preparedDirs, []string, error) {
 	var warnings []string
 	for _, nd := range d.named() {
@@ -268,7 +270,14 @@ func prepareRuntimeDirs(d RuntimeDirs) (*preparedDirs, []string, error) {
 			}
 		}
 	}
+	return p, warnings, nil
+}
 
+// prepareDatabaseFiles verifies the database files and their SQLite
+// sidecars, tightens their permissions and pre-creates missing databases.
+// It changes session data and therefore runs only under the session lock.
+func (p *preparedDirs) prepareDatabaseFiles() ([]string, error) {
+	var warnings []string
 	for _, db := range []struct {
 		root *os.Root
 		name string
@@ -276,15 +285,14 @@ func prepareRuntimeDirs(d RuntimeDirs) (*preparedDirs, []string, error) {
 		for _, name := range append([]string{db.name}, sidecars(db.name)...) {
 			w, err := ensurePrivateFile(db.root, name, name == db.name)
 			if err != nil {
-				p.Close()
-				return nil, warnings, err
+				return warnings, err
 			}
 			if w != "" {
 				warnings = append(warnings, w)
 			}
 		}
 	}
-	return p, warnings, nil
+	return warnings, nil
 }
 
 func sidecars(db string) []string {

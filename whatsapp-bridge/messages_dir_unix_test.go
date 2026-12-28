@@ -56,7 +56,7 @@ func TestSeparateMessagesDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prep, _, err := prepareRuntimeDirs(dirs)
+	prep, _, err := prepareRuntimeDirsAndFiles(dirs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestMessagesDirectorySymlinkAliasesRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("string check should pass: %v", err)
 	}
-	if _, _, err := prepareRuntimeDirs(dirs); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, _, err := prepareRuntimeDirsAndFiles(dirs); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("symlinked messages directory accepted: %v", err)
 	}
 
@@ -159,7 +159,7 @@ func TestMessagesDirectorySymlinkAliasesRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("string check should pass: %v", err)
 	}
-	if _, _, err := prepareRuntimeDirs(dirs2); err == nil || !strings.Contains(err.Error(), "overlap") {
+	if _, _, err := prepareRuntimeDirsAndFiles(dirs2); err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("alias of the session directory accepted: %v", err)
 	}
 
@@ -173,7 +173,7 @@ func TestMessagesDirectorySymlinkAliasesRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("string check should pass: %v", err)
 	}
-	if _, _, err := prepareRuntimeDirs(dirs3); err == nil || !strings.Contains(err.Error(), "overlap") {
+	if _, _, err := prepareRuntimeDirsAndFiles(dirs3); err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("session nested in messages directory via symlink accepted: %v", err)
 	}
 }
@@ -200,7 +200,7 @@ func TestNoAutomaticMigration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, err = prepareRuntimeDirs(dirs)
+			_, _, err = prepareRuntimeDirsAndFiles(dirs)
 			if err == nil || !strings.Contains(err.Error(), "never moved") || strings.Contains(err.Error(), base) {
 				t.Fatalf("legacy message database not reported: %v", err)
 			}
@@ -226,7 +226,7 @@ func TestNoAutomaticMigration(t *testing.T) {
 		writeFile(t, misplaced, []byte("synthetic session"))
 		before := fileHash(t, misplaced)
 		dirs, _ := loadRuntimeDirs(envMap(env))
-		if _, _, err := prepareRuntimeDirs(dirs); err == nil || !strings.Contains(err.Error(), "never be stored in the messages directory") {
+		if _, _, err := prepareRuntimeDirsAndFiles(dirs); err == nil || !strings.Contains(err.Error(), "never be stored in the messages directory") {
 			t.Fatalf("session in messages directory accepted: %v", err)
 		}
 		if fileHash(t, misplaced) != before {
@@ -241,7 +241,7 @@ func TestNoAutomaticMigration(t *testing.T) {
 			writeFile(t, filepath.Join(store, n), nil)
 		}
 		dirs, _ := loadRuntimeDirs(envMap(map[string]string{envStoreDir: store, envMediaUploadDir: filepath.Join(base, "u"), envMediaDownloadDir: filepath.Join(base, "d")}))
-		prep, _, err := prepareRuntimeDirs(dirs)
+		prep, _, err := prepareRuntimeDirsAndFiles(dirs)
 		if err != nil {
 			t.Fatal(err)
 		}

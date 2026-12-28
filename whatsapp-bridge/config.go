@@ -30,6 +30,8 @@ type Config struct {
 	Dirs   RuntimeDirs
 	Limits Limits
 	Log    LogConfig
+	// RLIMIT_NOFILE ceiling (WHATSAPP_MAX_OPEN_FILES)
+	MaxOpenFiles uint64
 }
 
 // Addr returns the listen address in host:port form (IPv6-safe).
@@ -108,6 +110,9 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.Log, err = loadLogConfig(getenv); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxOpenFiles, err = loadMaxOpenFiles(getenv); err != nil {
 		return Config{}, err
 	}
 

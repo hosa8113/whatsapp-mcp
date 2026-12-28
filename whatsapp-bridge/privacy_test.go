@@ -257,7 +257,7 @@ func newTestMediaDirs(t *testing.T) *MediaDirs {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prep, _, err := prepareRuntimeDirs(dirs)
+	prep, _, err := prepareRuntimeDirsAndFiles(dirs)
 	if err != nil {
 		t.Fatal(err)
 	}

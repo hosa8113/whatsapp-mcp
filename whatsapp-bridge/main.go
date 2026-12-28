@@ -50,7 +50,7 @@ type MessageStore struct {
 }
 
 // Initialize message store in dir (the store directory, prepared by
-// prepareRuntimeDirs in production)
+// prepareRuntimeDirs and prepareDatabaseFiles in production)
 func newMessageStoreAt(dir string, policy SyncPolicy) (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -927,13 +927,22 @@ func runBridge() int {
 	logSyncPolicy(cfg.Policy)
 	logSendPolicy(cfg.Send)
 
+	// Lower RLIMIT_NOFILE before any file, socket or database is opened.
+	if soft, hard, err := applyOpenFilesLimit(cfg.MaxOpenFiles); err != nil {
+		appLog.Error("open_files_limit_failed", "reason", err.Error())
+		return 1
+	} else if openFilesLimitEnforced {
+		appLog.Info("open_files_limit", "soft", soft, "hard", hard)
+	} else {
+		appLog.Warn("open_files_limit_not_enforced")
+	}
+
 	// SIGINT/SIGTERM start the graceful shutdown (also during pairing).
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
 	// Private files only (also SQLite WAL/SHM/journal created later), then
-	// create and verify the runtime directories and database files before
-	// the session is opened.
+	// create and verify the runtime directories.
 	setPrivateUmask()
 	prepared, warnings, err := prepareRuntimeDirs(cfg.Dirs)
 	for _, w := range warnings {
@@ -946,6 +955,28 @@ func runBridge() int {
 	defer prepared.Close()
 	if !unixPermissionsEnforced {
 		appLog.Warn("unix_permissions_not_enforced")
+	}
+
+	// Exclusive session lock before any session or message file is created,
+	// changed or opened and before REST or WhatsApp start; held until the
+	// process exits.
+	if err := lockSession(prepared.Store); err != nil {
+		if errors.Is(err, errSessionLocked) {
+			appLog.Error("session_locked")
+		} else {
+			appLog.Error("session_lock_failed", "reason", sessionLockReason(err))
+		}
+		return 1
+	}
+	appLog.Info("session_lock_acquired")
+
+	warnings, err = prepared.prepareDatabaseFiles()
+	for _, w := range warnings {
+		appLog.Warn("runtime_permissions_tightened", "detail", w)
+	}
+	if err != nil {
+		appLog.Error("runtime_dir_check_failed", "detail", err.Error())
+		return 1
 	}
 	media := newMediaDirs(cfg.Dirs, prepared, cfg.Limits)
 	if n := media.cleanupPartials(); n > 0 {
