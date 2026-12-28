@@ -41,3 +41,7 @@ ALLOW_MONITOR_WRITE=false
 MCP_TOOL_GROUPS=
 LOG_LEVEL=INFO
 LOG_FORMAT=json
+# RLIMIT_NOFILE set by bridge and MCP server themselves (256-65536, default 1024;
+# never raises the hard limit; the bridge does not preserve an inherited soft
+# limit below this value, see README, File descriptor limit)
+MAX_OPEN_FILES=1024

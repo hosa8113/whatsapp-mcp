@@ -13,8 +13,10 @@ from app_logging import configure_logging, log_event
 from config import (
     BRIDGE_TOOL_GROUPS,
     ConfigError,
+    apply_open_files_limit,
     check_token_source,
     load_log_config,
+    load_max_open_files,
     load_max_upload_bytes,
     load_sync_policy,
     load_tool_groups,
@@ -426,6 +428,11 @@ if __name__ == "__main__":
     try:
         log_config = load_log_config()
         configure_logging(log_config)
+        # Lower RLIMIT_NOFILE before any tool, child process (regex worker,
+        # ffmpeg) or bridge connection; also without tool groups
+        nofile = apply_open_files_limit(load_max_open_files())
+        if nofile is None:
+            log_event(logging.WARNING, "open_files_limit_not_enforced")
         groups = load_tool_groups()
         load_sync_policy()
         check_token_source()
@@ -444,5 +451,6 @@ if __name__ == "__main__":
     log_event(
         logging.INFO, "mcp_server_starting", tool_groups=",".join(groups) or "none",
         tools=sum(len(TOOL_GROUPS[g]) for g in groups), timezone=log_config.tz_name,
+        open_files=f"{nofile[0]}/{nofile[1]}" if nofile else "not_enforced",
     )
     lifecycle.run_stdio(mcp, runner)

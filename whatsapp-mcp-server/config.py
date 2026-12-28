@@ -483,6 +483,65 @@ def load_max_upload_bytes(env: Optional[Mapping[str, str]] = None) -> int:
     return int(raw)
 
 
+ENV_MAX_OPEN_FILES = "WHATSAPP_MAX_OPEN_FILES"
+# Same default and range as the bridge (whatsapp-bridge/rlimit.go)
+DEFAULT_MAX_OPEN_FILES = 1024
+MIN_MAX_OPEN_FILES = 256
+MAX_MAX_OPEN_FILES = 65536
+_MAX_OPEN_FILES_PATTERN = re.compile(r"[1-9][0-9]{0,5}")
+
+
+def load_max_open_files(env: Optional[Mapping[str, str]] = None) -> int:
+    """RLIMIT_NOFILE ceiling: unset or empty means the default; anything but a
+    decimal integer in range is an error (no sign, no leading zeros, no "unlimited")."""
+    env = os.environ if env is None else env
+    raw = env.get(ENV_MAX_OPEN_FILES, "")
+    if not raw:
+        return DEFAULT_MAX_OPEN_FILES
+    if not _MAX_OPEN_FILES_PATTERN.fullmatch(raw) or not MIN_MAX_OPEN_FILES <= int(raw) <= MAX_MAX_OPEN_FILES:
+        raise ConfigError(f"{ENV_MAX_OPEN_FILES} must be an integer between {MIN_MAX_OPEN_FILES} and {MAX_MAX_OPEN_FILES}")
+    return int(raw)
+
+
+def open_files_target(limit: int, soft: int, hard: int, infinity: int) -> Tuple[int, int]:
+    """Soft and hard RLIMIT_NOFILE to set: never above the configured limit, never
+    above an existing limit (infinity = RLIM_INFINITY counts as unbounded), soft <= hard."""
+    def cap(value: int) -> int:
+        return limit if value == infinity else min(limit, value)
+    new_hard = cap(hard)
+    return min(cap(soft), new_hard), new_hard
+
+
+def apply_open_files_limit(limit: int, resource_module=None) -> Optional[Tuple[int, int]]:
+    """Lower RLIMIT_NOFILE for this process and its children and verify the result.
+
+    Needs no privileges because it never raises a limit. Raises ConfigError if
+    the limit cannot be read, set or verified (fail closed). Returns None where
+    the platform has no RLIMIT_NOFILE (Windows): validated, not enforced."""
+    if resource_module is None:
+        try:
+            import resource as resource_module
+        except ImportError:
+            return None
+    res = resource_module
+    try:
+        soft, hard = res.getrlimit(res.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        raise ConfigError("open files limit cannot be read") from None
+    want = open_files_target(limit, soft, hard, res.RLIM_INFINITY)
+    try:
+        res.setrlimit(res.RLIMIT_NOFILE, want)
+    except (OSError, ValueError):
+        raise ConfigError("open files limit cannot be set") from None
+    try:
+        got = tuple(res.getrlimit(res.RLIMIT_NOFILE))
+    except (OSError, ValueError):
+        got = None
+    if got != want:
+        raise ConfigError("open files limit was not applied")
+    return want
+
+
 def resolve_messages_db_path(env: Optional[Mapping[str, str]] = None) -> str:
     """Return the absolute path of the message database.
 

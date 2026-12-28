@@ -218,6 +218,13 @@ def _image_id(key: str, value: str) -> str:
     return value
 
 
+def _max_open_files(key: str, value: str) -> str:
+    # Same range as WHATSAPP_MAX_OPEN_FILES in the bridge and the MCP server
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", value) or not 256 <= int(value) <= 65536:
+        raise DeployError(f"{key}: must be an integer between 256 and 65536")
+    return value
+
+
 def _endpoint(key: str, value: str) -> str:
     if value and (not _ENDPOINT_RE.fullmatch(value) or os.path.normpath(value[len("unix://"):]) != value[len("unix://"):]):
         raise DeployError(f"{key}: must be unix:///<absolute socket path>")
@@ -248,6 +255,7 @@ SCHEMA: Dict[str, Tuple[bool, str, Callable[[str, str], str]]] = {
     "MCP_TOOL_GROUPS": (False, "", _tool_groups),
     "LOG_LEVEL": (False, "INFO", _choice("DEBUG", "INFO", "WARN", "ERROR")),
     "LOG_FORMAT": (False, "text", _choice("text", "json")),
+    "MAX_OPEN_FILES": (False, "1024", _max_open_files),
 }
 # Never printed (recipients, chats)
 CONFIDENTIAL_KEYS = frozenset({"SEND_ALLOWLIST", "CHAT_ALLOWLIST"})
@@ -1282,7 +1290,7 @@ def compose_environment(ctx: Context, endpoint: str, image_ids: Optional[Dict[st
            "DOCKER_HOST": endpoint, "DOCKER_CONFIG": str(docker_config)}
     for key in ("BRIDGE_IMAGE", "MCP_IMAGE", "BACKEND_SUBNET", "EGRESS_SUBNET", "BRIDGE_IP", "UPLOAD_DIR",
                 "TOKEN_FILE", "SEND_MODE", "SEND_ALLOWLIST", "CHAT_SYNC_MODE", "CHAT_ALLOWLIST",
-                "ALLOW_MONITOR_WRITE", "MCP_TOOL_GROUPS", "LOG_LEVEL", "LOG_FORMAT"):
+                "ALLOW_MONITOR_WRITE", "MCP_TOOL_GROUPS", "LOG_LEVEL", "LOG_FORMAT", "MAX_OPEN_FILES"):
         env[f"WA_{key}"] = cfg[key]
     if image_ids is not None:
         for key in ("BRIDGE_IMAGE", "MCP_IMAGE"):

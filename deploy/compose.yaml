@@ -46,7 +46,9 @@ x-logging: &logging
     max-file: "3"
 
 # ulimits: applied by Docker; rootless Podman 4.9 drops every ulimit of a
-# container created through the Docker-compatible API (README, Limits).
+# container created through the Docker-compatible API (README, Limits). The
+# bridge and the MCP server therefore also lower RLIMIT_NOFILE themselves
+# (WHATSAPP_MAX_OPEN_FILES, account setting MAX_OPEN_FILES).
 x-bridge-limits: &bridge-limits
   cpus: 1.0
   mem_limit: 384m
@@ -103,6 +105,7 @@ services:
       WHATSAPP_BRIDGE_ALLOW_MONITOR_WRITE: ${WA_ALLOW_MONITOR_WRITE:?}
       WHATSAPP_LOG_LEVEL: ${WA_LOG_LEVEL:?}
       WHATSAPP_LOG_FORMAT: ${WA_LOG_FORMAT:?}
+      WHATSAPP_MAX_OPEN_FILES: ${WA_MAX_OPEN_FILES:?}
     secrets: *token-secret
     volumes: *bridge-volumes
     networks:
@@ -153,6 +156,7 @@ services:
       WHATSAPP_MCP_TOOL_GROUPS: ${WA_MCP_TOOL_GROUPS?}
       WHATSAPP_LOG_LEVEL: ${WA_LOG_LEVEL:?}
       WHATSAPP_LOG_FORMAT: ${WA_LOG_FORMAT:?}
+      WHATSAPP_MAX_OPEN_FILES: ${WA_MAX_OPEN_FILES:?}
     secrets: *token-secret
     volumes:
       - type: volume
@@ -205,6 +209,7 @@ services:
       WHATSAPP_CHAT_SYNC_MODE: none
       WHATSAPP_LOG_LEVEL: ${WA_LOG_LEVEL:?}
       WHATSAPP_LOG_FORMAT: ${WA_LOG_FORMAT:?}
+      WHATSAPP_MAX_OPEN_FILES: ${WA_MAX_OPEN_FILES:?}
     secrets: *token-secret
     volumes: *bridge-volumes
     networks:

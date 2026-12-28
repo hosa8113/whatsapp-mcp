@@ -135,6 +135,15 @@ class ResolvedComposeTests(DeployTestCase):
         self.assertEqual(sorted(v["target"] for v in svc["volumes"]),
                          sorted(v["target"] for v in doc["services"]["bridge"]["volumes"]))
 
+    def test_max_open_files_in_every_service(self):
+        doc, cfg = self.resolve()
+        self.assertEqual(cfg["MAX_OPEN_FILES"], "1024")
+        for name in ("bridge", "mcp", "bridge-pair"):
+            with self.subTest(service=name):
+                self.assertEqual(doc["services"][name]["environment"]["WHATSAPP_MAX_OPEN_FILES"], "1024")
+                if name != "bridge-pair":
+                    self.assertEqual(doc["services"][name]["ulimits"]["nofile"], {"soft": 1024, "hard": 1024})
+
     def test_pairing_never_sends_or_stores_even_if_the_account_does(self):
         doc, cfg = self.resolve("account-b")
         self.assertEqual(cfg["SEND_MODE"], "allowlist")

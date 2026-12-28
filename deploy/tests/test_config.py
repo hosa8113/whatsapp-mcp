@@ -41,6 +41,14 @@ class ParserTests(unittest.TestCase):
         self.assertEqual((cfg["SECRET_MOUNT"], cfg["ALLOW_DEV_IMAGES"], cfg["LOG_LEVEL"]),
                          ("compose-secret", "false", "INFO"))
 
+    def test_max_open_files(self):
+        self.assertEqual(parse(MAX_OPEN_FILES=None)["MAX_OPEN_FILES"], "1024")
+        for value in ("256", "1024", "65536"):
+            self.assertEqual(parse(MAX_OPEN_FILES=value)["MAX_OPEN_FILES"], value)
+        for value in ("0", "255", "65537", "01024", "-1", "+1024", "unlimited", "1e3", "1024.0", "１０２４"):
+            with self.subTest(value=value), self.assertRaises(preflight.DeployError):
+                parse(MAX_OPEN_FILES=value)
+
     def test_example_file_is_valid(self):
         text = (Path(preflight.HERE) / "account.conf.example").read_text()
         cfg = preflight.parse_config_text(text, "account-a")
