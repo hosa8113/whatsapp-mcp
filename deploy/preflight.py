@@ -8,6 +8,7 @@ own configuration file, networks, volumes, upload directory and token file.
   preflight.py compose <account> <operation>   operations: see OPERATIONS
   preflight.py init <account> [--plan]          explicit account initialisation
   preflight.py import-upload <account> <file>   copy one file into the account's upload directory
+  preflight.py backup <account> [--plan] [--include-downloads]   encrypted offline backup (backup.py)
 
 Rules:
 - The account file is parsed strictly (KEY=VALUE, known keys, restricted
@@ -255,6 +256,18 @@ def _endpoint(key: str, value: str) -> str:
     return value
 
 
+def _optional_path(key: str, value: str) -> str:
+    return check_path_syntax(key, value) if value else value
+
+
+def _int_range(low: int, high: int) -> Callable[[str, str], str]:
+    def check(key: str, value: str) -> str:
+        if not re.fullmatch(r"[1-9][0-9]{0,5}", value) or not low <= int(value) <= high:
+            raise DeployError(f"{key}: must be an integer between {low} and {high}")
+        return value
+    return check
+
+
 # key: (required, default, validator)
 SCHEMA: Dict[str, Tuple[bool, str, Callable[[str, str], str]]] = {
     "ACCOUNT_ID": (True, "", lambda k, v: check_account_id(v)),
@@ -280,6 +293,18 @@ SCHEMA: Dict[str, Tuple[bool, str, Callable[[str, str], str]]] = {
     "LOG_LEVEL": (False, "INFO", _choice("DEBUG", "INFO", "WARN", "ERROR")),
     "LOG_FORMAT": (False, "text", _choice("text", "json")),
     "MAX_OPEN_FILES": (False, "1024", _max_open_files),
+    # Encrypted offline backup (deploy/backup.py); optional: without them only
+    # the backup operation refuses. Limits in MiB with fixed upper bounds.
+    "BACKUP_DIR": (False, "", _optional_path),
+    "BACKUP_RECIPIENT_FILE": (False, "", _optional_path),
+    "BACKUP_SIGNING_KEY": (False, "", _optional_path),
+    "BACKUP_ALLOWED_SIGNERS_FILE": (False, "", _optional_path),
+    "BACKUP_MAX_SESSION_MIB": (False, "256", _int_range(1, 1024)),
+    "BACKUP_MAX_MESSAGES_MIB": (False, "1024", _int_range(1, 4096)),
+    "BACKUP_MAX_DOWNLOADS_MIB": (False, "2048", _int_range(1, 16384)),
+    "BACKUP_MAX_MEDIA_FILE_MIB": (False, "64", _int_range(1, 1024)),
+    "BACKUP_MAX_TAR_MIB": (False, "4096", _int_range(1, 32768)),
+    "BACKUP_TIMEOUT_SECONDS": (False, "600", _int_range(60, 7200)),
 }
 # Never printed (recipients, chats)
 CONFIDENTIAL_KEYS = frozenset({"SEND_ALLOWLIST", "CHAT_ALLOWLIST"})
@@ -504,6 +529,14 @@ class Host:
 
     def isatty(self) -> bool:
         return os.isatty(0) and os.isatty(1)
+
+    def mountinfo(self) -> str:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            return f.read(1 << 20)
+
+    def backup_reader_argv(self, cli: str, cid: str) -> List[str]:
+        """Starts the created backup reader container attached (stdin and stdout)."""
+        return [cli, "start", "--attach", "--interactive", cid]
 
 
 def resolve_paths(host: Host) -> Paths:
@@ -2094,7 +2127,9 @@ def _run_init_locked(ctx: Context, plan_only: bool) -> int:
 # --------------------------------------------------------------------------
 
 USAGE = ("usage: preflight.py compose <account> <operation> | preflight.py init <account> [--plan] | "
-         "preflight.py import-upload <account> <file>")
+         "preflight.py import-upload <account> <file> | "
+         "preflight.py backup <account> [--plan] [--include-downloads]")
+BACKUP_FLAGS = ("--plan", "--include-downloads")
 
 
 def main(argv: Sequence[str], host: Optional[Host] = None) -> int:
@@ -2115,6 +2150,15 @@ def main(argv: Sequence[str], host: Optional[Host] = None) -> int:
             check_account_id(argv[1])
             paths = resolve_paths(host)
             return run_import_upload(Context(host, paths, load_account(host, paths, argv[1])), argv[2])
+        if 2 <= len(argv) <= 4 and argv[0] == "backup":
+            flags = list(argv[2:])
+            if len(set(flags)) != len(flags) or not set(flags) <= set(BACKUP_FLAGS):
+                raise UsageError(USAGE)
+            check_account_id(argv[1])
+            paths = resolve_paths(host)
+            backup = _load_module("backup")
+            return backup.run(sys.modules[__name__], Context(host, paths, load_account(host, paths, argv[1])),
+                              plan="--plan" in flags, include_downloads="--include-downloads" in flags)
         raise UsageError(USAGE)
     except DeployError as exc:
         eprint(f"error: {exc}")

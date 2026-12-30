@@ -45,3 +45,23 @@ LOG_FORMAT=json
 # never raises the hard limit; the bridge does not preserve an inherited soft
 # limit below this value, see README, File descriptor limit)
 MAX_OPEN_FILES=1024
+
+# Encrypted offline backup (deploy/compose.sh <account> backup; README, Backup).
+# Optional: without the three files only the backup operation refuses.
+# Default BACKUP_DIR: ~/.local/state/whatsapp-mcp-backups (private, local
+# filesystem; never on a network share).
+#BACKUP_DIR=/srv/whatsapp-mcp/backups
+# age X25519 recipients (age1...), one per line; the private restore key is
+# kept offline, never on this host.
+#BACKUP_RECIPIENT_FILE=/srv/whatsapp-mcp/backup-keys/recipients.txt
+# Unencrypted OpenSSH Ed25519 key of this host (ssh-keygen -t ed25519 -N ''), mode 0600
+#BACKUP_SIGNING_KEY=/srv/whatsapp-mcp/backup-keys/signing_ed25519
+# whatsapp-mcp-backup namespaces="whatsapp-mcp-backup" ssh-ed25519 <public key>
+#BACKUP_ALLOWED_SIGNERS_FILE=/srv/whatsapp-mcp/backup-keys/allowed_signers
+# Limits (MiB) and the run timeout (seconds)
+#BACKUP_MAX_SESSION_MIB=256
+#BACKUP_MAX_MESSAGES_MIB=1024
+#BACKUP_MAX_DOWNLOADS_MIB=2048
+#BACKUP_MAX_MEDIA_FILE_MIB=64
+#BACKUP_MAX_TAR_MIB=4096
+#BACKUP_TIMEOUT_SECONDS=600

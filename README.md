@@ -52,9 +52,9 @@ Compose client: locally verified is **Docker Compose v5.8.1**, the successor of 
 
 Limits that remain: as long as the agent runs as the same OS user as the containers or the bridge (local development), it can read the token, the configuration and the session; container isolation does not change that. Access to the Docker daemon, the `docker` group or the rootless Podman user is equivalent to full access to all accounts. Plain HTTP from the MCP server to the bridge over the internal backend network is an explicit opt-in for exactly one IPv4 endpoint ([`WHATSAPP_BRIDGE_INTERNAL_HTTP`](#internal-http-between-containers)); `WHATSAPP_SEND_MODE=all` still needs a loopback bind. Not implemented yet: MCP over Streamable HTTP (stage 08).
 
-### Backup, restore, update and recovery (stage 07.7, decided, not implemented)
+### Backup, restore, update and recovery (stage 07.7; backup implemented, the rest decided)
 
-Designed in stage 07.7a; the decisions below are binding for the coming sub-stages, but **nothing of it is implemented yet**: there is no backup, restore, update or rollback operation, no session registry and no session marker.
+Designed in stage 07.7a; the decisions below are binding for the coming sub-stages. **Implemented (stage 07.7b): the encrypted offline backup** ([Backup](#backup), synthetic acceptance only; real sessions and keys follow in 07.7f). **Not implemented:** restore, session registry, session marker and generation, quarantine, update, rollback, scheduling and retention.
 
 | Topic | Decision |
 |---|---|
@@ -69,7 +69,19 @@ Designed in stage 07.7a; the decisions below are binding for the coming sub-stag
 | Updates | Explicit update operation with a mandatory backup; `start-bridge` never replaces a container. Software rollback and session restore are separate operations; older WhatsApp session data is never restored automatically. |
 | Automation | Scheduled backups only after the controlled acceptance (07.7f). |
 
-Binding security requirements for the implementation (S1–S11, **not implemented**):
+Binding security requirements for the implementation (S1–S11). Status after stage 07.7b:
+
+| Requirement | Status |
+|---|---|
+| S3 atomic publication | implemented (staging directory, `fsync`, signature, verification, `renameat2(RENAME_NOREPLACE)`, final verification; no automatic deletion) |
+| S8 backup currency | implemented: every manifest states `session_freshness: UNVERIFIED`; no generation or instance id is invented |
+| S9 consistency | implemented: session lock held by the reader for the whole stream, offline check, journal check, stat before/after, manifest = archived bytes (checked again by the wrapper while streaming) |
+| S10 signatures and trust | implemented for creation: Ed25519, namespace `whatsapp-mcp-backup`, verified only against `BACKUP_ALLOWED_SIGNERS_FILE` |
+| S11 no plaintext intermediates | implemented: streaming only, reader with log driver `none` (verified before the start), no TTY, nothing written to disk unencrypted |
+| S4 restore plan and manifest | partial: the manifest (format 1) exists; a restore plan does not (07.7c) |
+| S1, S2, S5, S6, S7 | not implemented (07.7c/07.7d) |
+
+The requirements:
 
 - **S1 Session generation:** a backup that may be outdated is never classified as current; automatic engine restarts, direct starts, crashes and unknown states are taken into account conservatively; missing or contradictory generations mean UNKNOWN or refusal. A generation is no proof of cryptographic session consistency.
 - **S2 Persistent session registry:** survives host restarts (persistent private state directory, not only a runtime directory), atomic updates with `fsync` and private permissions, safe handling of interrupted updates; missing, damaged or contradictory entries are refused, lost identity assignments are never recreated automatically.
@@ -349,6 +361,7 @@ Reproducibility limits: base images and Python/Go dependencies are pinned, relea
 | `deploy/compose.sh <account> <operation>` | the only supported way to run Compose for an account |
 | `deploy/init-account.sh <account> [--plan]` | explicit one-time account initialisation |
 | `deploy/preflight.py` | validation and wrapper core, Python standard library only (Python ≥ 3.11) |
+| `deploy/backup.py`, `deploy/backup_reader.py` | encrypted offline backup: wrapper side and the reader that runs in the isolated reader container ([Backup](#backup)) |
 | `deploy/account.conf.example` | synthetic example account file |
 | `deploy/tests/` | deployment tests: `python3 -I -B -m unittest discover -s deploy/tests -t deploy` |
 
@@ -375,6 +388,8 @@ Reproducibility limits: base images and Python/Go dependencies are pinned, relea
 | `CHAT_SYNC_MODE`, `CHAT_ALLOWLIST`, `ALLOW_MONITOR_WRITE` | `none`, empty, `false` |
 | `MCP_TOOL_GROUPS` | empty (no tools) or a subset of `read,send,media,admin` |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `text` |
+| `BACKUP_DIR`, `BACKUP_RECIPIENT_FILE`, `BACKUP_SIGNING_KEY`, `BACKUP_ALLOWED_SIGNERS_FILE` | optional; only the `backup` operation needs them ([Backup](#backup)) |
+| `BACKUP_MAX_*_MIB`, `BACKUP_TIMEOUT_SECONDS` | backup limits, see [Backup](#backup) |
 
 Allowlists are never printed: `compose.sh … config` redacts them; error messages name keys, never values.
 
@@ -443,6 +458,67 @@ Copies exactly **one** regular file into the upload directory of exactly one acc
 
 **Mount hardening (not changed, review in stage 09):** a named local Podman volume `type=none,o=bind,nosuid,nodev,noexec` over a synthetic upload directory, mounted into a read-only container without capabilities, gave `nosuid,nodev` (owner 10001:10001, mode `0700`, writable as before), but **not** `noexec` (measured, Podman 4.9.3). Using it would need a fourth external volume per account, changes to `init-account.sh`, `preflight.py` and `compose.yaml` and a migration of existing upload directories; this is decided against for now (no fourth volume kind, no migration) and remains a review item of stage 09. The risk stays mitigated by `no-new-privileges`, `cap_drop: ALL` and the host user's lack of write access.
 
+#### Backup
+
+```bash
+deploy/compose.sh account-a stop-bridge                  # the backup never stops anything itself
+deploy/compose.sh account-a backup --plan                # read-only checks
+deploy/compose.sh account-a backup                       # session, messages.db, account file
+deploy/compose.sh account-a backup --include-downloads   # plus completed downloads
+```
+
+**Status (stage 07.7b):** implemented; tested with synthetic accounts and throwaway keys only — automated tests (`deploy/tests/test_backup.py`: real `age` and `ssh-keygen`, the real reader as a local process, synthetic engine), 19 targeted mutations, and an acceptance with rootless Podman 4.9.3, the 07.4h release images and two synthetic, never paired accounts. **Not implemented:** restore (07.7c), session registry, marker and generation, quarantine, update and rollback, scheduling, retention. **`RUNTIME=docker` is refused** until the Docker acceptance (07.8). Real sessions and keys: 07.7f.
+
+**Configuration** (account file; without the three file keys only `backup` refuses, nothing else changes):
+
+| Key | Rule (default) |
+|---|---|
+| `BACKUP_DIR` | absolute path (`~/.local/state/whatsapp-mcp-backups`, resolved from `HOME`, no shell expansion). Created `0700` if missing (only the last component; its parent must exist, be yours and not group/other writable); an existing one must be a private directory of yours. No symlink in any component; not `/`, `HOME` or a system directory; must not overlap the deployment configuration, the repository, the container storage, `~/.ssh`, `~/.gnupg`, any account's upload or token directory. Local filesystem only (`ext4`, `xfs`, `btrfs`, from `/proc/self/mountinfo`): network and FUSE filesystems such as CIFS are refused |
+| `BACKUP_RECIPIENT_FILE` | required for `backup`: 1–16 age **X25519** recipients (`age1…`, one per line, `#` comments; several for key rotation). Plugin and SSH recipients and passphrases are refused; a private age key (`AGE-SECRET-KEY-…`) in it is refused — the restore key never belongs on the backup host |
+| `BACKUP_SIGNING_KEY` | required: an **unencrypted** OpenSSH Ed25519 private key (`ssh-keygen -t ed25519 -N '' -f …`): no prompt is possible, so it is protected by its file permissions and a dedicated user; no ssh-agent is used |
+| `BACKUP_ALLOWED_SIGNERS_FILE` | required: lines `whatsapp-mcp-backup namespaces="whatsapp-mcp-backup" ssh-ed25519 <key>` (no other identity, option or key type); must contain the signing key's public key; kept independently of the backups |
+| `BACKUP_MAX_SESSION_MIB` | 256 (1–1024): `whatsapp.db` |
+| `BACKUP_MAX_MESSAGES_MIB` | 1024 (1–4096): `messages.db` |
+| `BACKUP_MAX_DOWNLOADS_MIB` | 2048 (1–16384): all downloads together |
+| `BACKUP_MAX_MEDIA_FILE_MIB` | 64 (1–1024): one download |
+| `BACKUP_MAX_TAR_MIB` | 4096 (1–32768): the plaintext TAR stream including headers, padding and manifest |
+| `BACKUP_TIMEOUT_SECONDS` | 600 (60–7200): the whole run |
+
+Fixed: account file 16 KiB, `MANIFEST.json` 1 MiB, 100 000 downloads, member names ≤ 99 bytes. Key files are opened without following links and must be regular files of yours with one link (signing key: no group/other bits; the public files: not group/other writable), outside `BACKUP_DIR`, the repository and every upload directory, in a directory that is yours and not group/other writable. They are opened once and used through these descriptors (`/dev/fd/N`), never by path again.
+
+**`--plan`** is read-only: it creates no directory or file, takes no lock, uses no private key (the signing key is checked by its metadata only) and starts no container. It checks the configuration, the public key files, volumes, images and the offline state; everything that needs the reader (session lock, journals, integrity, device count, schema versions, sizes) is shown as `NOT CHECKED`. It claims no integrity, exact size or freshness.
+
+**Offline preconditions** (under the account lock, the same lock as `start-bridge`, `stop-bridge` and `pair`; busy → refused): every volume exists with this account's labels, owner 10001 and mode `0700`; the images pass the usual checks; **no container of this engine that mounts one of the account's three volumes may hold it** (the same rule as for the session: running, created, restarting, or stopped but restartable count; a bridge stopped with `stop-bridge` does not) — this also covers MCP one-offs and pairing; an unclear container assignment refuses. The backup never stops or starts the bridge or any other container. The rules of `start-bridge`, `pair`, `run-mcp` and `import-upload` are unchanged; while the reader runs, `start-bridge` and `pair` refuse because it mounts the session volume (and the bridge could not take the session lock).
+
+**Reader container:** created with `podman create` from the verified MCP image (by ID, no build, no pull): `--rm --interactive --network none --log-driver none --user 10001:10001 --read-only --read-only-tmpfs=false --cap-drop ALL --security-opt no-new-privileges --pids-limit 32 --memory 512m --no-hosts`, entrypoint `/usr/local/bin/python3`, labels `ch.klf.whatsapp-mcp.role=backup-reader` and `.backup-of=<account>`. Mounts, all read-only: `deploy/backup_reader.py` (single file), the session and messages volumes, the downloads volume only with `--include-downloads`. Never: the upload directory, the token, a key, an engine socket, the repository or `HOME`. Before it starts, its actual configuration (`podman inspect`, including Podman's `CreateCommand`) is compared field by field — command, image ID, user, TTY, environment (only the image's variables plus the engine's own), read-only root, network `none`, log driver `none`, capabilities, `no-new-privileges`, privileged, ports, devices, tmpfs, auto-remove, restart policy, PIDs limit and exactly the expected mounts — and the volumes are inventoried again (`podman create` silently creates a missing volume; such a volume has no labels and is refused). Any difference: the unstarted container is removed by its ID (`podman rm`, not forced; the only removal the backup ever makes, of its own never-started container) and nothing is backed up. It is started attached (`podman start --attach --interactive`, stdin: the run description; stdout: the archive). With `--log-driver none` nothing of the stream reaches a container log.
+
+**Reader (`deploy/backup_reader.py`, inside the container):** opens the volume directories without following links (owner 10001, `0700`), takes the bridge's session lock (`flock(LOCK_EX|LOCK_NB)` on `session.lock`, which must exist and be a private file of 10001) and holds it until it exits; refuses SQLite `-journal`, `-wal` or `-shm` files and any unexpected entry in the session and messages volumes; opens each file with `O_NOFOLLOW` relative to its directory (regular, one link, owner 10001, `0600`); opens both databases read-only with `immutable=1` through the checked descriptor; requires `PRAGMA integrity_check` = `ok`, exactly one `whatsmeow_version` row and **exactly one device** (only the count is recorded); computes a schema fingerprint of `messages.db` (it has no schema version: `UNVERSIONED`); checks every file's device, inode, size, mtime, ctime, owner, mode and link count before and after reading and the directory listings at the end. Downloads: completed regular files only (names `[A-Za-z0-9][A-Za-z0-9._-]*`, sorted); `.partial-*` files are excluded and counted; links, directories and other files refuse. **No byte is written before every check passed.** Errors are fixed codes (`reader: <code>` on stderr), never tracebacks or paths.
+
+**Archive (stream format 1):** uncompressed, restricted ustar: `session/whatsapp.db`, `messages/messages.db`, `config/account.conf`, `downloads/<name>` (only with `--include-downloads`), `MANIFEST.json` last; regular files only, mode `0600`, uid/gid 10001, no links, directories, PAX or GNU extensions. The account file comes from the wrapper (which already read and parsed it; it is passed to the reader on stdin) and is refused if it looks like it contains a token or key (64-hex strings without `sha256:`, `AGE-SECRET-KEY-`, PEM, SSH public keys, `Bearer`; also in comments — a heuristic). Never included: `session.lock`, journals, temporary files, uploads, the token, keys, logs, audit files.
+
+**Manifest (`MANIFEST.json`, inside the encrypted archive):** format and version, backup UUID, account id, time in UTC and Europe/Zurich, deployment revision and dirty flag, `MIN_REVISION`, policy version, SHA-256 of the reader, both full image IDs with their OCI and build labels, whatsmeow schema and compat version, device count, `messages.db` schema fingerprint and `UNVERSIONED`, the included and excluded components with reasons, every member with path, type, size, SHA-256, mode and mtime, integrity results, offline/journal/lock status, `complete: true`, and **`session_freshness: UNVERIFIED`** (S8: there is no session generation or instance marker yet, so no backup is demonstrably current). No phone numbers, JIDs, identity fingerprints, keys or recipients.
+
+**Pipeline:** reader → wrapper → `age --encrypt --recipient …` → staging file; streamed in 1 MiB blocks, never buffered completely. On its way the wrapper checks the stream itself (`StreamValidator`: header checksums, member order and names, per-member and total limits, padding, end of archive) and finally compares the manifest with the SHA-256 and size of every archived byte and the account file it sent. Every exit status and a premature end are checked. On a timeout, `SIGTERM`, `SIGINT` or `SIGHUP` the wrapper kills its own reader container (`podman kill`), the attach client and `age`, and waits for them; nothing is retried. The staging directory is created only with the first byte of a valid stream, so a refusal by the reader leaves nothing behind.
+
+**Publication:** `BACKUP_DIR/<account>/.staging-<uuid>/backup.tar.age` (created `O_EXCL`, `0600`) → `fsync` → `ssh-keygen -Y sign -n whatsapp-mcp-backup` (no agent, no prompt) → `backup.tar.age.sig` (`O_EXCL`, `0600`, `fsync`) → `ssh-keygen -Y verify` against `BACKUP_ALLOWED_SIGNERS_FILE` → `fsync` of the staging directory → `renameat2(RENAME_NOREPLACE)` to `BACKUP_DIR/<account>/<UTC>-<uuid>/` → `fsync` of the account directory → final verification (same directory and file inodes, exactly the two files, SHA-256 and signature again). A filesystem without `RENAME_NOREPLACE` is refused (no check-then-rename fallback); an existing target is never overwritten. Nothing is ever deleted automatically: a staging directory left by a failure is reported with its path and must be removed deliberately.
+
+Output: the published directory on stdout; on stderr the size and SHA-256 of `backup.tar.age`, the verified signature and the member count. Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | published and verified |
+| 1 | failed, nothing published, no staging left |
+| 2 | invalid configuration or invocation |
+| 3 | published but not confirmed (the directory exists under its final name; check it before relying on it) |
+| 4 | security refusal (bridge or another container holds a volume, lock busy, journal present, unsafe file, unexpected reader container configuration, secret-looking account file) |
+| 5 | failed after the staging directory was created; nothing published, staging left in place |
+
+**Checking a backup (manual):** `ssh-keygen -Y verify -f <allowed_signers> -I whatsapp-mcp-backup -n whatsapp-mcp-backup -s backup.tar.age.sig < backup.tar.age`. Decrypting needs the offline restore key; never extract a decrypted archive to a shared or synced location (restore staging follows in 07.7c).
+
+**Measured (rootless Podman 4.9.3, synthetic accounts and data, stage 07.7b):** default backup and backup with downloads published and verified; decrypted in memory only: member order, every SHA-256 equal to the source files and to the manifest, the account file byte-identical, `UNVERIFIED`; sources unchanged (hash, size, mtime, ctime, inode, mode, owner, link count); no plaintext in the backup directory; ~810 MB in 6 s at 42 MB peak memory of the wrapper (streaming); an interrupted run (SIGTERM during the stream) ended with exit 5, the staging directory with a partial encrypted file left, no reader container or process left; session lock held by another process, a journal or WAL file, a created container on the messages volume and a held account lock each refused (exit 4) without leaving anything; a second account was backed up independently. The engine socket was not needed (the wrapper uses the `podman` CLI).
+
+**Limits:** offline consistency relies on the wrapper's container inventory of this engine and on the cooperative session lock: a process outside the engine, a bridge older than 07.4f or a privileged host process are not covered. `deploy/backup_reader.py` is mounted from the checked-out repository; its SHA-256 is recorded in the manifest, but a change of the file between the hash and the container start is not detected. The secret check of the account file is a heuristic. Under rootless Podman with cgroups v1 the memory and PIDs limits of the reader may not be enforced. A valid signature proves the origin from a holder of the signing key, not the currency or correctness of the session (S10); a compromised backup host can still sign. Restore, key rotation procedures and restores on another host follow with 07.7c–07.7g.
+
 #### Token
 
 One token file per account, created by the operator (`umask 077; openssl rand -hex 32 > <TOKEN_FILE>`); its directory must be `0700`, owned by the user and dedicated to it: not `/`, `HOME`, a parent of `HOME`, a general system directory, the repository, the deployment configuration or the container storage (so `init-account.sh` can never re-own an unrelated file of the user). It reaches the containers as `/run/secrets/bridge_token` (`WHATSAPP_BRIDGE_TOKEN_FILE`), never as a variable, label, argument or log line. The bridge's token-file checks are unchanged (regular file, no symlink, one hard link, ≤ 1024 bytes, owner = process UID, no group/other bits).
@@ -499,9 +575,10 @@ deploy/compose.sh account-a run-mcp        # MCP over stdio for one client
 deploy/compose.sh account-a stop-bridge
 deploy/compose.sh account-a config         # resolved configuration, allowlists redacted
 deploy/compose.sh account-a import-upload ~/Dokumente/rechnung.pdf   # one file into the upload directory
+deploy/compose.sh account-a backup --plan  # encrypted offline backup (see Backup); --include-downloads
 ```
 
-Exactly these eight operations are accepted, with exactly two arguments (`import-upload`: exactly three; see [Upload import](#upload-import)), in the shell script and again in `preflight.py`; no Compose argument is passed through. There is no `down`, `rm`, `exec`, `build`, `pull`, `push`, prune or image cleanup. Every Compose call gets:
+Exactly these nine operations are accepted, with exactly two arguments (`import-upload`: exactly three; `backup`: up to two flags, `--plan` and `--include-downloads`; see [Upload import](#upload-import) and [Backup](#backup)), in the shell script and again in `preflight.py`; no Compose argument is passed through. There is no `down`, `rm`, `exec`, `build`, `pull`, `push`, prune or image cleanup. Every Compose call gets:
 
 - the fixed files (`--file compose.yaml` [+ `compose.secret-bind.yaml`]), `--project-name wa-<account>`, `--env-file /dev/null` (a planted `.env` is never read);
 - a clean environment: `PATH`, `HOME`, `LANG`, the validated `WA_*` values, `DOCKER_HOST` and an empty private `DOCKER_CONFIG` — no inherited `COMPOSE_*`, `DOCKER_CONTEXT`, `WHATSAPP_*` or other variables;
