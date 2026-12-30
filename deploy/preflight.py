@@ -40,6 +40,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -48,21 +49,22 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 
 
-def _load_upload_import():
-    """deploy/upload_import.py, loaded by path: with python -I the script
-    directory is not on sys.path, and no other module of that name is used."""
-    path = HERE / "upload_import.py"
-    loaded = sys.modules.get("upload_import")
+def _load_module(name: str):
+    """deploy/<name>.py, loaded by path: with python -I the script directory
+    is not on sys.path, and no other module of that name is used."""
+    path = HERE / f"{name}.py"
+    loaded = sys.modules.get(name)
     if loaded is not None and Path(getattr(loaded, "__file__", "")).resolve() == path:
         return loaded
-    spec = importlib.util.spec_from_file_location("upload_import", path)
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["upload_import"] = module
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
 
-upload_import = _load_upload_import()
+upload_import = _load_module("upload_import")
+token_check = _load_module("token_check")
 COMPOSE_FILE = HERE / "compose.yaml"
 SECRET_BIND_FILE = HERE / "compose.secret-bind.yaml"
 
@@ -116,9 +118,9 @@ _ENDPOINT_RE = re.compile(r"unix://(?:/[A-Za-z0-9._-]+)+")
 _KEY_LINE_RE = re.compile(r"([A-Z][A-Z0-9_]*)=(.*)")
 _SAFE_VALUE_RE = re.compile(r"[A-Za-z0-9@%+,./:=_-]*")
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
-_TOKEN_MARKERS = ("changeme", "change_me", "change-me", "replaceme", "replace_me", "replace-me",
-                  "example", "placeholder", "your_token", "your-token", "yourtoken")
+# How long an operation waits for the short global token lock (held only while
+# token files are read and compared, or while init sets the owner of one).
+TOKEN_LOCK_WAIT = 15.0
 
 # Paths an upload directory must never be or contain
 _SYSTEM_TREES = ("/proc", "/sys", "/dev", "/run", "/boot", "/etc", "/bin", "/sbin", "/usr",
@@ -1025,15 +1027,104 @@ def upload_dir_problem(host: Host, cfg: AccountConfig, mapping: Mapping) -> Opti
 
 def check_token_text(raw: str) -> None:
     """The bridge's token rules (config.go validateToken); never echoes the token."""
-    token = raw[:-1] if raw.endswith("\n") else raw
-    if len(token) < 32:
-        raise DeployError("TOKEN_FILE: token must be at least 32 characters (openssl rand -hex 32)")
-    if not _TOKEN_RE.fullmatch(token):
-        raise DeployError("TOKEN_FILE: token contains invalid characters")
-    if any(marker in token.lower() for marker in _TOKEN_MARKERS):
-        raise DeployError("TOKEN_FILE: token looks like a placeholder")
-    if len(set(token)) < 8:
-        raise DeployError("TOKEN_FILE: token has too little variety")
+    problem = token_check.token_problem(raw[:-1] if raw.endswith("\n") else raw)
+    if problem:
+        raise DeployError(f"TOKEN_FILE: {problem}")
+
+
+# --------------------------------------------------------------------------
+# Token uniqueness across the accounts of this configuration directory
+# --------------------------------------------------------------------------
+
+def token_lock(ctx: Context) -> "AccountLock":
+    """Short host-wide lock around reading and comparing token files (and the
+    owner change of a token file by init). Lock order: _init, then the account
+    lock, then this one; nothing else is acquired while it is held, and it is
+    never inherited by Compose. "_tokens" cannot be an account id."""
+    return AccountLock(ctx, "_tokens", "the token check of another operation is still running; try again",
+                       wait=TOKEN_LOCK_WAIT)
+
+
+def _token_verdict(ctx: Context, accounts: List[AccountConfig]) -> Tuple[List[str], List[Tuple[int, int]]]:
+    """Statuses and duplicate pairs of the accounts' token files; tokens never leave
+    token_check (helper process under podman unshare, or this process with docker)."""
+    host, cfg = ctx.host, ctx.cfg
+    paths = [a["TOKEN_FILE"] for a in accounts]
+    if cfg.runtime == "docker":
+        # no user namespace: only files this user may read can be compared
+        return token_check.compare(paths, (host.getuid(), CONTAINER_UID))
+    rc, out = host.run([runtime_cli(host, cfg), "unshare", "/usr/bin/python3", "-I", "-B",
+                        str(HERE / "token_check.py"), "helper", "0", str(CONTAINER_UID), "--", *paths], cfg)
+    if rc != 0:
+        raise DeployError("the token check could not be run (podman unshare); token uniqueness cannot be verified")
+    try:
+        return token_check.parse_verdict(out, len(paths))
+    except ValueError:
+        raise DeployError("the token check returned an unexpected answer; token uniqueness cannot be verified") \
+            from None
+
+
+def account_initialised(host: Host, cfg: AccountConfig, other: AccountConfig, network_names: List[str]) -> bool:
+    """True if any resource init-account creates for the other account exists
+    (backend network, a volume, the upload directory); unclear inventories deny."""
+    if other.network_name("backend") in network_names:
+        return True
+    rc, out = host.run([runtime_cli(host, cfg), "volume", "ls", "--format", "{{.Name}}"], cfg)
+    if rc != 0:
+        raise DeployError("volume inventory failed")
+    names = [n for n in out.split("\n") if n]
+    if any(other.volume_name(kind) in names for kind in VOLUME_KINDS):
+        return True
+    try:
+        host.lstat(other["UPLOAD_DIR"])
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass  # cannot be inspected: treated as initialised (deny)
+    return True
+
+
+def token_uniqueness_problems(ctx: Context, others: List[AccountConfig], network_names: List[str],
+                              locked: bool = False) -> List[str]:
+    """Every account of this configuration directory needs its own effective token.
+    Problems name only account ids and a fixed reason. A token file that cannot be
+    verified denies, except the missing token file of an account that was clearly
+    never initialised. locked=True: the caller holds token_lock."""
+    cfg = ctx.cfg
+    accounts = [cfg, *others]
+    if len(accounts) < 2:
+        return []
+    if any(other.runtime != cfg.runtime for other in others):
+        return ["accounts with another RUNTIME share this configuration directory; token uniqueness cannot be "
+                "verified"]
+    if locked:
+        statuses, pairs = _token_verdict(ctx, accounts)
+    else:
+        with token_lock(ctx):
+            statuses, pairs = _token_verdict(ctx, accounts)
+    problems = []
+    for index, (account, status) in enumerate(zip(accounts, statuses)):
+        if status == "ok" or (index == 0 and status == "missing"):  # own missing file: token_file_problem
+            continue
+        who = "TOKEN_FILE of this account" if index == 0 else f"the token file of account {account.account}"
+        if status == "missing":
+            if not account_initialised(ctx.host, cfg, account, network_names):
+                continue  # never initialised: no token to compare yet
+            problems.append(f"{who} does not exist although the account is initialised; token uniqueness "
+                            "cannot be verified")
+        elif status == "unreadable" and cfg.runtime == "docker":
+            problems.append(f"{who} cannot be read by this user; with RUNTIME=docker token uniqueness can only be "
+                            "verified by a user who can read every account's token file (see README)")
+        else:
+            problems.append(f"{who} {token_check.STATUSES[status]}; token uniqueness cannot be verified")
+    for i, j in pairs:
+        if i == 0:
+            problems.append(f"TOKEN_FILE contains the same token as the token file of account {accounts[j].account}; "
+                            "every account needs its own token (openssl rand -hex 32)")
+        else:
+            problems.append(f"accounts {accounts[i].account} and {accounts[j].account} use the same token; "
+                            "every account needs its own token (openssl rand -hex 32)")
+    return problems
 
 
 # --------------------------------------------------------------------------
@@ -1463,6 +1554,7 @@ def full_problems(ctx: Context, *, images: bool = True, volumes: bool = True) ->
     for problem in (upload_dir_problem(host, cfg, mapping), token_file_problem(host, cfg, mapping)):
         if problem:
             problems.append(problem)
+    problems += token_uniqueness_problems(ctx, others, [net.name for net in inv.networks])
     if volumes:
         for kind, vol in list_volumes(host, cfg).items():
             if vol is None:
@@ -1488,16 +1580,26 @@ class AccountLock:
     """Serialises lifecycle operations of one account (wrapper only; see README)."""
 
     def __init__(self, ctx: Context, name: Optional[str] = None,
-                 busy: str = "another lifecycle operation of this account is running"):
+                 busy: str = "another lifecycle operation of this account is running", wait: float = 0):
         run_dir = ctx.paths.run_dir
         _ensure_private_dir(ctx.host, run_dir)
         self.path = run_dir / f"{name or ctx.cfg.account}.lock"
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(self.fd)
-            raise DeployError(busy) from None
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    self.fd = -1
+                    raise DeployError(busy) from None
+                time.sleep(0.05)
+            except BaseException:
+                os.close(self.fd)
+                self.fd = -1
+                raise
 
     def release(self) -> None:
         if self.fd >= 0:
@@ -1850,7 +1952,11 @@ def plan_init(ctx: Context) -> Tuple[List[Step], List[str]]:
     except DeployError as exc:
         problems.append(str(exc))
 
-    # Token file: provided by the operator; only its owner and mode are set
+    # Token file: provided by the operator; only its owner and mode are set.
+    # Its token must differ from every other account's (checked now, before any
+    # step, and again under the token lock right before the owner is changed).
+    network_names = [net.name for net in inv.networks]
+    problems += token_uniqueness_problems(ctx, others, network_names)
     token_problem = token_file_problem(host, cfg, mapping)
     if token_problem:
         token = cfg["TOKEN_FILE"]
@@ -1858,8 +1964,15 @@ def plan_init(ctx: Context) -> Tuple[List[Step], List[str]]:
             raw = read_private_file(host, Path(token), "TOKEN_FILE", MAX_TOKEN_FILE_BYTES)
             check_token_text(raw)
             del raw
-            steps.append(Step("set TOKEN_FILE to container UID/GID 10001, mode 0400",
-                              lambda: set_owner_in_namespace(host, cfg, token, "file", 0o400)))
+
+            def provision_token() -> None:
+                with token_lock(ctx):
+                    duplicate = token_uniqueness_problems(ctx, load_other_accounts(host, ctx.paths, cfg.account),
+                                                          network_names, locked=True)
+                    if duplicate:
+                        raise DeployError("; ".join(duplicate))
+                    set_owner_in_namespace(host, cfg, token, "file", 0o400)
+            steps.append(Step("set TOKEN_FILE to container UID/GID 10001, mode 0400", provision_token))
         except DeployError as exc:
             problems.append(f"{token_problem}; cannot provision it: {exc}")
 
@@ -1961,9 +2074,12 @@ def _run_init_locked(ctx: Context, plan_only: bool) -> int:
         done.append(step.description)
     mapping = id_mapping(ctx.host, cfg)
     final = [p for p in (upload_dir_problem(ctx.host, cfg, mapping), token_file_problem(ctx.host, cfg, mapping)) if p]
-    backend = [net for net in list_networks(ctx.host, cfg) if net.name == cfg.network_name("backend")]
+    networks = list_networks(ctx.host, cfg)
+    backend = [net for net in networks if net.name == cfg.network_name("backend")]
     if len(backend) != 1 or backend_mismatches(backend[0], cfg):
         final.append(f"network {cfg.network_name('backend')} is missing or does not match")
+    final += token_uniqueness_problems(ctx, load_other_accounts(ctx.host, ctx.paths, cfg.account),
+                                       [net.name for net in networks])
     for kind, vol in list_volumes(ctx.host, cfg).items():
         problem = "volume missing" if vol is None else dir_owner_problem(ctx.host, vol.mountpoint, mapping, vol.name)
         if problem:

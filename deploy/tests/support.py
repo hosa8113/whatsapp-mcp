@@ -6,6 +6,7 @@ state, records every command and simulates the rootless UID mapping: files
 chown. Everything lives in a private temporary directory.
 """
 
+import fcntl
 import json
 import os
 import secrets
@@ -78,6 +79,11 @@ class FakeHost(preflight.Host):
         self.compose_rc = 0
         self.helper_prefix = None   # Python code run after importing the helper module (error injection, pauses)
         self.helper_runs = []       # (argv as given, return code, stdout)
+        self.token_owners = None    # owners the token helper accepts (default: the test user, as 0 and 10001)
+        self.token_result = None    # (rc, stdout) instead of running the token helper
+        self.token_hook = None      # called before the token helper runs
+        self.token_runs = []        # (argv as given, return code, stdout, stderr, token lock held)
+        self.exec_token_lock = []   # token lock held at exec (must be False)
 
     # filesystem with owner overrides
     def lstat(self, path):
@@ -95,7 +101,40 @@ class FakeHost(preflight.Host):
     def isatty(self):
         return self.tty
 
+    def token_lock_held(self):
+        """True if another open file description holds the wrapper's token lock."""
+        path = Path(self.environ["WA_DEPLOY_CONFIG_DIR"]) / "run" / "_tokens.lock"
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    def _token_helper(self, args):
+        """The real token helper without a user namespace: the operator and the
+        container user are both the test user unless token_owners says otherwise."""
+        held = self.token_lock_held()
+        if self.token_hook:
+            self.token_hook()
+        if self.token_result is not None:
+            rc, out = self.token_result
+            self.token_runs.append((args, rc, out, "", held))
+            return rc, out
+        owners = [str(o) for o in (self.token_owners or (os.getuid(), os.getuid()))]
+        r = subprocess.run([sys.executable, "-I", "-B", args[4], "helper", *owners, *args[8:]],
+                           capture_output=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
+        out, err = r.stdout.decode("ascii", "replace"), r.stderr.decode("ascii", "replace")
+        self.token_runs.append((args, r.returncode, out, err, held))
+        return r.returncode, out
+
     def exec(self, argv, env, keep_fds=()):
+        self.exec_token_lock.append(self.token_lock_held())
         self.execs.append((list(argv), dict(env), list(keep_fds)))
         for fd in keep_fds:  # the real exec hands them to Compose, which ends later
             os.close(fd)
@@ -136,6 +175,9 @@ class FakeHost(preflight.Host):
     def _runtime(self, args):
         if args[:2] == ["unshare", "cat"]:
             return 0, self.uid_map if args[2].endswith("uid_map") else self.gid_map
+        if args[:5] == ["unshare", "/usr/bin/python3", "-I", "-B", str(preflight.HERE / "token_check.py")]:
+            assert args[5:9] == ["helper", "0", "10001", "--"], args[5:9]
+            return self._token_helper(args)
         if args[:2] == ["unshare", "/usr/bin/python3"]:
             path, kind, mode, dev, ino = args[5:10]
             st = os.lstat(path)
@@ -289,6 +331,28 @@ class DeployTestCase(unittest.TestCase):
                             self.values["MCP_IMAGE"]: image("whatsapp-mcp-server")}
         self.host.bridge_image = self.host.images[self.values["BRIDGE_IMAGE"]]["Id"]
         self.host.networks = [self.own_network("backend")]
+
+    def add_account(self, name, token_text=None, index=1, initialised=False, provisioned=False):
+        """Another account of the same configuration directory with its own subnets,
+        upload directory and token file (token_text None: no token file)."""
+        data = self.root / "data" / name
+        (data / "secrets").mkdir(parents=True, mode=0o700)
+        values = dict(self.values, ACCOUNT_ID=name, BACKEND_SUBNET=f"172.31.{200 + 2 * index}.0/28",
+                      BRIDGE_IP=f"172.31.{200 + 2 * index}.2", EGRESS_SUBNET=f"172.31.{201 + 2 * index}.0/28",
+                      UPLOAD_DIR=str(data / "uploads"), TOKEN_FILE=str(data / "secrets" / "bridge_token"))
+        self.write_config(values, account=name)
+        token = data / "secrets" / "bridge_token"
+        if token_text is not None:
+            token.write_bytes(token_text.encode("ascii") if isinstance(token_text, str) else token_text)
+            token.chmod(0o600)
+        if provisioned:
+            self.host.owner[str(token)] = (MAPPED_UID, MAPPED_GID, 0o400)
+        if initialised:
+            for kind in preflight.VOLUME_KINDS:
+                self.host.add_volume(f"wa-{name}-{kind}", {
+                    "ch.klf.whatsapp-mcp.account": name, "ch.klf.whatsapp-mcp.volume": kind,
+                    "ch.klf.whatsapp-mcp.managed-by": "init-account"})
+        return token
 
     def own_network(self, kind, **changes):
         """podman network inspect item: the backend as init creates it, the egress as Compose does."""

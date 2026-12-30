@@ -550,7 +550,8 @@ class InitTests(DeployTestCase):
 
     def changes(self):
         return [c for c in self.host.calls if c[1:3] in (["volume", "create"], ["network", "create"],
-                                                          ["unshare", "/usr/bin/python3"])]
+                                                          ["unshare", "/usr/bin/python3"])
+                and c[5:6] != [str(preflight.HERE / "token_check.py")]]  # the token check changes nothing
 
     def test_plan_changes_nothing(self):
         rc, out, _ = self.init(plan=True)
