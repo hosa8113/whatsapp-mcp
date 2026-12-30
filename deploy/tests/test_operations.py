@@ -137,7 +137,8 @@ class LifecycleOperationTests(OperationTestCase):
     def test_start_bridge(self):
         self.run_op("start-bridge")
         argv, env, fds = self.exec_args()
-        self.assert_tail(argv, ["up", "--detach", "--no-build", "--pull", "never", "--no-deps", "bridge"])
+        self.assert_tail(argv, ["up", "--detach", "--no-build", "--pull", "never", "--no-deps", "--no-recreate",
+                               "bridge"])
         self.assertEqual(len(fds), 1)  # the account lock stays held by Compose
         self.assertEqual(self.destructive_calls(), [])
         self.assert_verified_image_ids(env)
@@ -370,7 +371,8 @@ class LifecycleOperationTests(OperationTestCase):
         self.host.containers[PROJECT_FILTER] = [container("bridge"), container("mcp", cid="c2")]
         self.host.health = {"c1": "healthy"}
         _, out, _ = self.run_op("status")
-        self.assertEqual(out.splitlines(), ["bridge\trunning\thealthy", "mcp\trunning\t-"])
+        self.assertEqual(out.splitlines(), ["bridge\trunning\thealth=healthy\tlast-health=-",
+                                         "mcp\trunning\thealth=-\tlast-health=-"])
         self.assert_not_started()
 
 

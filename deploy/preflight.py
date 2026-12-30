@@ -1116,6 +1116,7 @@ class Container:
     service: str
     project: str
     state: str
+    labels: Dict[str, str] = field(default_factory=dict)
 
 
 def list_containers(host: Host, cfg: AccountConfig, filter_arg: str) -> List[Container]:
@@ -1138,7 +1139,7 @@ def list_containers(host: Host, cfg: AccountConfig, filter_arg: str) -> List[Con
         if not isinstance(state, str) or not isinstance(cid, str):
             raise DeployError("container inventory: unexpected output")
         result.append(Container(cid, labels.get("com.docker.compose.service", ""),
-                                labels.get("com.docker.compose.project", ""), state.lower()))
+                                labels.get("com.docker.compose.project", ""), state.lower(), labels))
     return result
 
 
@@ -1204,6 +1205,235 @@ def container_state(host: Host, cfg: AccountConfig, cid: str) -> Tuple[str, Opti
 
 def container_health(host: Host, cfg: AccountConfig, cid: str) -> str:
     return container_state(host, cfg, cid)[0]
+
+
+# --------------------------------------------------------------------------
+# Bridge lifecycle (start-bridge never stops, replaces or recreates a container)
+# --------------------------------------------------------------------------
+
+# Rootless Podman lists the dropped default capabilities instead of "ALL".
+_PODMAN_DEFAULT_CAPS = frozenset({"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE",
+                                  "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"})
+_STATE_RE = re.compile(r"[a-z]{1,20}")
+# Variables Podman and Docker add to every container
+_ENGINE_ENV = frozenset({"HOME", "HOSTNAME", "container"})
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def bridge_containers(host: Host, cfg: AccountConfig) -> List[Container]:
+    """Every container of the account's Compose project or with its account label;
+    returns the bridge containers. Unclear assignments deny: every container must
+    carry both the project and the account label, and a bridge needs consistent
+    service, role and one-off labels."""
+    found: Dict[str, Container] = {}
+    for filter_arg in (f"label=com.docker.compose.project={cfg.project}", f"label={LABEL}.account={cfg.account}"):
+        for c in list_containers(host, cfg, filter_arg):
+            found[c.id] = c
+    bridges = []
+    for c in found.values():
+        if c.project != cfg.project or c.labels.get(f"{LABEL}.account") != cfg.account:
+            raise DeployError("a container has an unclear account assignment (project and account labels "
+                              "disagree); nothing was started")
+        role = c.labels.get(f"{LABEL}.role")
+        if c.service != "bridge" and role != "bridge":
+            continue
+        if (c.service, role, c.labels.get("com.docker.compose.oneoff")) != ("bridge", "bridge", "False"):
+            raise DeployError("a bridge container has contradictory labels; nothing was started")
+        bridges.append(c)
+    return bridges
+
+
+def _as_list(value: object) -> Optional[List[str]]:
+    if value is None:
+        return []
+    if isinstance(value, str):  # Podman joins the entrypoint with spaces
+        return value.split(" ") if value else []
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    return None
+
+
+def _options(value: str) -> set:
+    return set(value.split(","))
+
+
+def _env_map(entries: object) -> Optional[Dict[str, str]]:
+    if entries is None:
+        return {}
+    if not isinstance(entries, list):
+        return None
+    result = {}
+    for entry in entries:
+        key, sep, value = str(entry).partition("=")
+        if not sep or key in result:
+            return None
+        result[key] = value
+    return result
+
+
+def _seconds(duration: object) -> Optional[int]:
+    """Compose duration ("30s", "1m30s") in whole seconds."""
+    parts = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", str(duration))
+    if not parts or not any(parts.groups()):
+        return None
+    h, m, s = (int(g or 0) for g in parts.groups())
+    return h * 3600 + m * 60 + s
+
+
+def bridge_config_problems(item: dict, resolved: dict, image_id: str, image_config: dict) -> List[str]:
+    """Differences between an existing bridge container and the bridge service as
+    Compose resolves it now (verified image ID; image_config is the image's Config).
+    Names fields, never values. Unexpected or missing inspect data counts as a
+    difference (fail closed)."""
+    problems: List[str] = []
+    service = resolved["services"]["bridge"]
+    config = item.get("Config") if isinstance(item.get("Config"), dict) else {}
+    hc = item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
+
+    def differs(field_name: str, ok: bool) -> None:
+        if not ok:
+            problems.append(f"the existing bridge container differs in: {field_name}")
+
+    differs("image", normalize_image_id(item.get("Image")) == image_id)
+    labels = config.get("Labels") if isinstance(config.get("Labels"), dict) else {}
+    differs("labels", all(labels.get(k) == v for k, v in (service.get("labels") or {}).items()))
+    differs("user", config.get("User") == service.get("user"))
+    # the complete environment: the image's, overridden by the service's, plus only
+    # the variables the engine adds itself (values not compared)
+    env, image_env = _env_map(config.get("Env")), _env_map(image_config.get("Env"))
+    if env is None or image_env is None:
+        problems.append("the existing bridge container differs in: environment (unreadable)")
+        env, image_env = env or {}, image_env or {}
+    expected_env = dict(image_env)
+    expected_env.update({k: "" if v is None else str(v) for k, v in (service.get("environment") or {}).items()})
+    for key in sorted(set(expected_env) | set(env)):
+        if key in _ENGINE_ENV and key not in expected_env:
+            continue
+        name = key if _ENV_NAME_RE.fullmatch(key) else "(unexpected variable name)"
+        differs(f"environment {name}", env.get(key) == expected_env.get(key))
+    entrypoint = service.get("entrypoint")
+    differs("entrypoint", _as_list(config.get("Entrypoint")) == _as_list(
+        image_config.get("Entrypoint") if entrypoint is None else entrypoint))
+    want_signal = service.get("stop_signal")
+    if want_signal:  # Podman reports the number, Docker the name
+        known = signal.Signals.__members__.get(want_signal)
+        differs("stop signal", known is not None and str(config.get("StopSignal")) in {want_signal, str(known.value)})
+    grace = _seconds(service["stop_grace_period"]) if service.get("stop_grace_period") else None
+    differs("stop grace period", grace is not None and config.get("StopTimeout") == grace)
+    differs("command", _as_list(config.get("Cmd")) == _as_list(service.get("command")))
+    health = config.get("Healthcheck") if isinstance(config.get("Healthcheck"), dict) else {}
+    differs("healthcheck", health.get("Test") == (service.get("healthcheck") or {}).get("test"))
+
+    differs("read-only root filesystem", hc.get("ReadonlyRootfs") is True and service.get("read_only") is True)
+    differs("privileged", hc.get("Privileged") is False)
+    differs("added capabilities", not hc.get("CapAdd"))
+    dropped = {str(c).upper().removeprefix("CAP_") for c in (hc.get("CapDrop") or [])}
+    differs("dropped capabilities", service.get("cap_drop") == ["ALL"]
+            and ("ALL" in dropped or _PODMAN_DEFAULT_CAPS <= dropped))
+    differs("no-new-privileges", any(o in ("no-new-privileges", "no-new-privileges:true")
+                                     for o in (hc.get("SecurityOpt") or [])))
+    differs("init", hc.get("Init") is True and service.get("init") is True)
+    differs("pids limit", hc.get("PidsLimit") == service.get("pids_limit"))
+    try:
+        differs("memory limit", hc.get("Memory") == int(service.get("mem_limit")))
+        differs("memory+swap limit", hc.get("MemorySwap") == int(service.get("memswap_limit")))
+        differs("cpus", hc.get("NanoCpus") == int(float(service.get("cpus")) * 1_000_000_000))
+    except (TypeError, ValueError):
+        problems.append("the resolved bridge service has no complete resource limits")
+    policy = hc.get("RestartPolicy") if isinstance(hc.get("RestartPolicy"), dict) else {}
+    differs("restart policy", (policy.get("Name") or "no") == (service.get("restart") or "no"))
+    differs("published ports", not hc.get("PortBindings") and hc.get("PublishAllPorts") is False
+            and not service.get("ports"))
+    network_names = {resolved["networks"][k]["name"] for k in (service.get("networks") or {})}
+    differs("network mode", hc.get("NetworkMode") in ({"bridge", "default"} | network_names))
+    for mode in ("PidMode", "IpcMode", "UTSMode", "UsernsMode"):
+        value = hc.get(mode)
+        differs(mode, isinstance(value, str) and value != "host" and not value.startswith("container:"))
+    differs("devices", not hc.get("Devices"))
+    log_config = hc.get("LogConfig") if isinstance(hc.get("LogConfig"), dict) else {}
+    differs("log driver", log_config.get("Type") == (service.get("logging") or {}).get("driver"))
+    tmpfs_expected = dict(t.split(":", 1) for t in service.get("tmpfs") or [])
+    tmpfs = hc.get("Tmpfs") if isinstance(hc.get("Tmpfs"), dict) else {}
+    differs("tmpfs mounts", set(tmpfs) == set(tmpfs_expected)
+            and all(_options(o) <= _options(str(tmpfs[p])) for p, o in tmpfs_expected.items()))
+    # Podman does not report sysctls in inspect; Docker does
+    if hc.get("Sysctls"):
+        differs("sysctls", {k: str(v) for k, v in hc["Sysctls"].items()}
+                == {k: str(v) for k, v in (service.get("sysctls") or {}).items()})
+
+    expected_mounts = set()
+    for v in service.get("volumes") or []:
+        if v.get("type") == "volume":
+            expected_mounts.add(("volume", resolved["volumes"][v["source"]]["name"], v["target"], not v.get("read_only")))
+        else:
+            expected_mounts.add((v.get("type"), v.get("source"), v["target"], not v.get("read_only")))
+    for s in service.get("secrets") or []:
+        expected_mounts.add(("bind", resolved["secrets"][s["source"]]["file"],
+                             "/run/secrets/" + (s.get("target") or s["source"]), False))
+    actual_mounts = set()
+    for m in item.get("Mounts") or []:
+        kind = m.get("Type") if isinstance(m, dict) else None
+        if kind == "volume":
+            actual_mounts.add(("volume", m.get("Name"), m.get("Destination"), m.get("RW") is True))
+        else:
+            actual_mounts.add((kind, m.get("Source") if isinstance(m, dict) else None,
+                               m.get("Destination") if isinstance(m, dict) else None,
+                               isinstance(m, dict) and m.get("RW") is True))
+    differs("mounts (volumes, uploads, token)", actual_mounts == expected_mounts)
+
+    networks = (item.get("NetworkSettings") or {}).get("Networks")
+    differs("networks", isinstance(networks, dict) and set(networks) == network_names)
+    # Podman does not report the static IP of a stopped container; the bind address is
+    # checked through WHATSAPP_BRIDGE_HOST above (another IP fails the bridge's listen).
+    for key, net in (service.get("networks") or {}).items():
+        want = (net or {}).get("ipv4_address")
+        actual = ((networks or {}).get(resolved["networks"][key]["name"]) or {}).get("IPAMConfig") or {}
+        if want and actual.get("IPv4Address"):
+            differs("backend address", actual.get("IPv4Address") == want)
+    return problems
+
+
+def plan_bridge_start(ctx: Context, resolve: Callable[[], dict]) -> str:
+    """Under the account lock: "create" when the account has no bridge container,
+    "start" for its stopped, unchanged container; anything else is refused."""
+    host, cfg = ctx.host, ctx.cfg
+    bridges = bridge_containers(host, cfg)
+    if len(bridges) > 1:
+        raise DeployError("more than one bridge container of this account exists; nothing was started")
+    if not bridges:
+        return "create"
+    c = bridges[0]
+    if c.state == "running":
+        raise DeployError("the bridge of this account is already running; start-bridge never stops, replaces "
+                          "or restarts a container (to restart: stop-bridge, then start-bridge)")
+    if c.state not in STOPPED_STATES:
+        state = c.state if _STATE_RE.fullmatch(c.state) else "unknown"
+        raise DeployError(f"the bridge container is in state {state}; it is never started, replaced or "
+                          "removed automatically")
+    if holds_session(host, cfg, c):
+        raise DeployError("the stopped bridge may be restarted automatically by the engine (restart policy, "
+                          "not stopped explicitly); run stop-bridge first")
+    item = inspect_container(host, cfg, c.id)
+    state = item.get("State") if item else None
+    if not isinstance(state, dict) or state.get("Running") is not False:
+        raise DeployError("the bridge container cannot be inspected; nothing was started")
+    image_id = ctx.image_ids.get("BRIDGE_IMAGE", "")
+    rc, out = host.run([runtime_cli(host, cfg), "image", "inspect", image_id], cfg)
+    data = _json(out, "image inspect") if rc == 0 else None
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise DeployError("the verified bridge image cannot be inspected; nothing was started")
+    image_config = data[0].get("Config")
+    try:
+        problems = bridge_config_problems(item, resolve(), image_id, image_config)
+    except (KeyError, TypeError, AttributeError):
+        problems = ["the existing bridge container or the resolved configuration cannot be compared"]
+    if problems:
+        for p in problems:
+            eprint(f"error: {p}")
+        raise DeployError("the existing bridge container does not match the verified configuration and images; "
+                          "an explicit update is required (not automated before stage 07.7); nothing was "
+                          "started, changed or removed")
+    return "start"
 
 
 # --------------------------------------------------------------------------
@@ -1368,7 +1598,11 @@ def compose_base(bin_path: str, cfg: AccountConfig) -> List[str]:
 
 
 OPERATION_ARGS = {
-    "start-bridge": ["up", "--detach", "--no-build", "--pull", "never", "--no-deps", "bridge"],
+    # start-bridge: "up" only when the account has no bridge container; --no-recreate
+    # keeps Compose from replacing one that appeared meanwhile. An existing, stopped
+    # and verified container is started with "start", which never creates one.
+    "start-bridge": ["up", "--detach", "--no-build", "--pull", "never", "--no-deps", "--no-recreate", "bridge"],
+    "start-bridge-existing": ["start", "bridge"],
     "stop-bridge": ["stop", "bridge"],
     "run-mcp": ["--profile", "mcp", "run", "--rm", "--no-deps", "--no-TTY", "--pull", "never", "mcp"],
     "pair": ["--profile", "pairing", "run", "--rm", "--no-deps", "--pull", "never", "bridge-pair"],
@@ -1411,14 +1645,28 @@ def run_compose(ctx: Context, operation: str) -> int:
         return 0
 
     if operation == "status":
+        # health is current only while the container runs; otherwise the engine
+        # keeps the last recorded value, shown separately
         for c in list_containers(host, cfg, f"label=com.docker.compose.project={cfg.project}"):
-            health = container_health(host, cfg, c.id) if c.service == "bridge" else "-"
-            print(f"{c.service or '?'}\t{c.state}\t{health}")
+            health, last = "-", "-"
+            if c.service == "bridge":
+                recorded = container_health(host, cfg, c.id)
+                health, last = (recorded, "-") if c.state == "running" else ("-", recorded)
+            print(f"{c.service or '?'}\t{c.state}\thealth={health}\tlast-health={last}")
         return 0
+
+    def resolve() -> dict:
+        """The services as Compose resolves them with the verified image IDs."""
+        rc, out = host.run(base + ["config", "--format", "json"], env=compose_environment(ctx, endpoint, ctx.image_ids),
+                           timeout=120)
+        data = _json(out, "compose config") if rc == 0 else None
+        if not isinstance(data, dict):
+            raise DeployError("compose config failed; nothing was started")
+        return data
 
     lock = AccountLock(ctx) if operation in ("start-bridge", "stop-bridge", "pair") else None
     try:
-        _check_before_start(ctx, operation)
+        mode = _check_before_start(ctx, operation, resolve)
         if operation in IMAGE_OPERATIONS:
             env = compose_environment(ctx, endpoint, ctx.image_ids)
     except BaseException:
@@ -1427,17 +1675,20 @@ def run_compose(ctx: Context, operation: str) -> int:
         raise
     # The lock fd is inherited, so Compose holds it until it ends (pair: the
     # whole interactive session).
-    host.exec(base + OPERATION_ARGS[operation], env, keep_fds=[lock.fd] if lock else [])
+    host.exec(base + OPERATION_ARGS[mode or operation], env, keep_fds=[lock.fd] if lock else [])
     return 0  # not reached with the real host
 
 
-def _check_before_start(ctx: Context, operation: str) -> None:
+def _check_before_start(ctx: Context, operation: str, resolve: Callable[[], dict]) -> Optional[str]:
+    """Checks under the account lock; returns the OPERATION_ARGS key to run."""
     host, cfg = ctx.host, ctx.cfg
     if operation == "start-bridge":
         require_ok(full_problems(ctx), "start-bridge")
         others = [c for c in session_users(host, cfg) if (c.project, c.service) != (cfg.project, "bridge")]
         if others:
             raise DeployError("the session volume is in use by another container (pairing?); not started")
+        if plan_bridge_start(ctx, resolve) == "start":
+            return "start-bridge-existing"
     elif operation == "pair":
         if not host.isatty():
             raise DeployError("pair needs an interactive terminal")
@@ -1456,6 +1707,7 @@ def _check_before_start(ctx: Context, operation: str) -> None:
         if image is None or image != ctx.image_ids.get("BRIDGE_IMAGE"):
             raise DeployError("the running bridge does not use the verified bridge image; the MCP server is "
                               "not started (stop-bridge, then start-bridge)")
+    return None
 
 
 # --------------------------------------------------------------------------
