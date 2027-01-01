@@ -80,3 +80,11 @@ MAX_OPEN_FILES=1024
 # active session instance. An existing session is registered explicitly once:
 #   deploy/compose.sh <account> stop-bridge
 #   deploy/compose.sh <account> session --register
+#
+# Update and rollback (README, Update and rollback): BRIDGE_IMAGE/MCP_IMAGE
+# (and the *_IMAGE_ID pins) are changed only by you, after a backup with the
+# old values ("backup" writes the proof an update needs). Then
+#   deploy/compose.sh <account> update --plan | --apply
+# After the first update, start-bridge, pair and run-mcp use only the recorded
+# image pair; changing the values here alone is never an update. A rollback
+# ("rollback --plan | --apply") needs the recorded previous pair set here.
