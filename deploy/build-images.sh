@@ -65,6 +65,9 @@ revision="$(git rev-parse HEAD)"
 # Policy semantics version of this source state (checked by deploy/preflight.py)
 policy_version="$(sed -n 's/^const policySemanticsVersion = \([0-9][0-9]*\)$/\1/p' whatsapp-bridge/sync_policy.go)"
 [ -n "$policy_version" ] || { echo "policySemanticsVersion not found" >&2; exit 1; }
+# Schema compatibility label (testdata/schema_compat.json; checked by deploy/preflight.py)
+schema_label="$(sed -n 's/^  "label": "\(1:whatsmeow-[0-9]*-[0-9]*:messages-[0-9a-f]\{64\}\)",$/\1/p' testdata/schema_compat.json)"
+[ -n "$schema_label" ] || { echo "schema label not found in testdata/schema_compat.json" >&2; exit 1; }
 source_url="$(git remote get-url origin 2>/dev/null | sed -E 's#^git@([^:]+):#https://\1/#; s#^(https?://)[^@/]+@#\1#; s#\.git$##')"
 context_sha="$(inputs_sha256)"
 
@@ -103,7 +106,8 @@ common=("${build[@]}" --platform "$platform" "${timestamp_args[@]}"
   --label "org.opencontainers.image.created=$created"
   --label "ch.klf.whatsapp-mcp.build-kind=$kind"
   --label "ch.klf.whatsapp-mcp.context-sha256=$context_sha"
-  --label "ch.klf.whatsapp-mcp.policy-version=$policy_version")
+  --label "ch.klf.whatsapp-mcp.policy-version=$policy_version"
+  --label "ch.klf.whatsapp-mcp.schema-compat=$schema_label")
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

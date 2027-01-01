@@ -62,7 +62,10 @@ DOWNLOAD_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,%d}" % (MAX_NAME_BYT
 # session.instance: the registry marker (stage 07.7c); checked, never archived (the
 # manifest records the instance id; an activated restore gets a new marker)
 MARKER_NAME = "session.instance"
-SESSION_ENTRIES = frozenset({"session.lock", "whatsapp.db", MARKER_NAME})
+# session.generation: the bridge's own start counter (stage 07.7d, S1); checked, never
+# archived (a restored copy starts its own count; the registry records the value)
+GENERATION_NAME = "session.generation"
+SESSION_ENTRIES = frozenset({"session.lock", "whatsapp.db", MARKER_NAME, GENERATION_NAME})
 MESSAGES_ENTRIES = frozenset({"messages.db"})
 SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 PARTIAL_PREFIX = ".partial-"
@@ -663,9 +666,10 @@ def stream(session_dir: str, messages_dir: str, downloads_dir: Optional[str], ui
     session_names, messages_names = _entries(sdir), _entries(mdir)
     _check_entries(session_names, SESSION_ENTRIES, "whatsapp.db")
     _check_entries(messages_names, MESSAGES_ENTRIES, "messages.db")
-    if MARKER_NAME in session_names:
-        mfd0, _ = _open_file(sdir, MARKER_NAME, uid, gid)
-        os.close(mfd0)
+    for extra in (MARKER_NAME, GENERATION_NAME):
+        if extra in session_names:
+            mfd0, _ = _open_file(sdir, extra, uid, gid)
+            os.close(mfd0)
     sfd, sst = _open_file(sdir, "whatsapp.db", uid, gid)
     mfd, mst = _open_file(mdir, "messages.db", uid, gid)
     if sst.st_size > limits["session"] or mst.st_size > limits["messages"]:

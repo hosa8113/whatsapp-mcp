@@ -85,6 +85,11 @@ POLICY_VERSION = 2
 # Only moves forward.
 MIN_REVISION = "4d4bf6368956c96b449db39f76478e2d0c1fcfbd"
 LABEL = "ch.klf.whatsapp-mcp"
+# Schema compatibility rule (stage 07.7d): both images carry the label of the
+# database schemas their bridge writes; it must equal this checkout's definition.
+# A label is metadata: the bridge's own schema guard stays binding at every start.
+SCHEMA_COMPAT_FILE = REPO / "testdata" / "schema_compat.json"
+SCHEMA_LABEL = LABEL + ".schema-compat"
 VOLUME_KINDS = ("session", "messages", "downloads")
 IMAGE_TITLES = {"BRIDGE_IMAGE": "whatsapp-bridge", "MCP_IMAGE": "whatsapp-mcp-server"}
 # /28 by default: gateway + bridge + up to 12 concurrent MCP one-off
@@ -1183,6 +1188,20 @@ def image_problems(host: Host, cfg: AccountConfig) -> List[str]:
     return check_images(host, cfg)[0]
 
 
+def schema_compat_label() -> str:
+    """The schema label of this checkout (testdata/schema_compat.json); raises DeployError."""
+    try:
+        with open(SCHEMA_COMPAT_FILE, "rb") as f:
+            doc = json.loads(f.read(65536).decode("utf-8"))
+        label = doc["label"] if doc.get("format") == "whatsapp-mcp-schema-compat" and doc.get("rule_version") == 1 \
+            else None
+    except (OSError, ValueError, UnicodeDecodeError, AttributeError, KeyError):
+        label = None
+    if not isinstance(label, str) or not re.fullmatch(r"1:whatsmeow-[0-9]{1,4}-[0-9]{1,4}:messages-[0-9a-f]{64}", label):
+        raise DeployError("testdata/schema_compat.json is missing or invalid")
+    return label
+
+
 def check_images(host: Host, cfg: AccountConfig) -> Tuple[List[str], Dict[str, str]]:
     """Problems and the verified image IDs. Labels and ID come from the same inspect
     answer; Compose is then given the ID, so a tag moved afterwards is never used."""
@@ -1216,6 +1235,9 @@ def check_images(host: Host, cfg: AccountConfig) -> Tuple[List[str], Dict[str, s
             problems.append(f"{key} is a development image (set ALLOW_DEV_IMAGES=true only for local tests)")
         if labels.get(f"{LABEL}.policy-version") != str(POLICY_VERSION):
             problems.append(f"{key} has no matching policy-version label ({POLICY_VERSION})")
+        if labels.get(SCHEMA_LABEL) != schema_compat_label():
+            problems.append(f"{key} has no schema-compat label of this checkout (built before stage 07.7d or for "
+                            "another database schema)")
         pinned = cfg[f"{key}_ID"]
         if pinned and pinned != image_id:
             problems.append(f"{key} does not have the pinned image ID {key}_ID")

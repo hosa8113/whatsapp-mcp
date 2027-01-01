@@ -1,0 +1,138 @@
+{
+  "format": "whatsapp-mcp-schema-compat",
+  "label": "1:whatsmeow-16-8:messages-ff0518c706f0b6e3dc451ea92165d6bc1f678105a19402878012f1b6afa804dd",
+  "messages": {
+    "fingerprint_sha256": "ff0518c706f0b6e3dc451ea92165d6bc1f678105a19402878012f1b6afa804dd",
+    "user_version": 0
+  },
+  "rule": "exact: a database is compatible with a bridge only if the whatsmeow version/compat, the whatsmeow table and column set and the messages.db sqlite_master fingerprint (user_version 0) all equal the values this bridge writes; no migration",
+  "rule_version": 1,
+  "session": {
+    "compat": 8,
+    "engine": "whatsmeow",
+    "tables": {
+      "whatsmeow_app_state_mutation_macs": [
+        "index_mac",
+        "jid",
+        "name",
+        "value_mac",
+        "version"
+      ],
+      "whatsmeow_app_state_sync_keys": [
+        "fingerprint",
+        "jid",
+        "key_data",
+        "key_id",
+        "timestamp"
+      ],
+      "whatsmeow_app_state_version": [
+        "hash",
+        "jid",
+        "name",
+        "version"
+      ],
+      "whatsmeow_chat_settings": [
+        "archived",
+        "chat_jid",
+        "muted_until",
+        "our_jid",
+        "pinned",
+        "wasa_root_secret_id"
+      ],
+      "whatsmeow_contacts": [
+        "business_name",
+        "first_name",
+        "full_name",
+        "our_jid",
+        "push_name",
+        "redacted_phone",
+        "their_jid"
+      ],
+      "whatsmeow_device": [
+        "adv_account_sig",
+        "adv_account_sig_key",
+        "adv_details",
+        "adv_device_sig",
+        "adv_key",
+        "business_name",
+        "companion_meta_nonce",
+        "facebook_uuid",
+        "identity_key",
+        "jid",
+        "lid",
+        "lid_migration_ts",
+        "noise_key",
+        "platform",
+        "push_name",
+        "registration_id",
+        "signed_pre_key",
+        "signed_pre_key_id",
+        "signed_pre_key_sig"
+      ],
+      "whatsmeow_event_buffer": [
+        "ciphertext_hash",
+        "insert_timestamp",
+        "our_jid",
+        "plaintext",
+        "server_timestamp"
+      ],
+      "whatsmeow_identity_keys": [
+        "identity",
+        "our_jid",
+        "their_id"
+      ],
+      "whatsmeow_lid_map": [
+        "lid",
+        "pn"
+      ],
+      "whatsmeow_message_secrets": [
+        "chat_jid",
+        "key",
+        "message_id",
+        "our_jid",
+        "sender_jid"
+      ],
+      "whatsmeow_nct_salt": [
+        "our_jid",
+        "salt"
+      ],
+      "whatsmeow_pre_keys": [
+        "jid",
+        "key",
+        "key_id",
+        "uploaded"
+      ],
+      "whatsmeow_privacy_tokens": [
+        "our_jid",
+        "sender_timestamp",
+        "their_jid",
+        "timestamp",
+        "token"
+      ],
+      "whatsmeow_retry_buffer": [
+        "chat_jid",
+        "format",
+        "message_id",
+        "our_jid",
+        "plaintext",
+        "timestamp"
+      ],
+      "whatsmeow_sender_keys": [
+        "chat_id",
+        "our_jid",
+        "sender_id",
+        "sender_key"
+      ],
+      "whatsmeow_sessions": [
+        "our_jid",
+        "session",
+        "their_id"
+      ],
+      "whatsmeow_version": [
+        "compat",
+        "version"
+      ]
+    },
+    "version": 16
+  }
+}

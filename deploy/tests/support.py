@@ -47,7 +47,7 @@ def config_text(values):
 def image(title, **labels):
     base = {"org.opencontainers.image.title": title, "org.opencontainers.image.revision": REVISION,
             "ch.klf.whatsapp-mcp.build-kind": "release", "ch.klf.whatsapp-mcp.context-sha256": CONTEXT,
-            "ch.klf.whatsapp-mcp.policy-version": "2"}
+            "ch.klf.whatsapp-mcp.policy-version": "2", preflight.SCHEMA_LABEL: preflight.schema_compat_label()}
     base.update(labels)
     return {"Id": secrets.token_hex(32), "Os": "linux", "Architecture": "amd64",
             "Labels": {k: v for k, v in base.items() if v is not None}}

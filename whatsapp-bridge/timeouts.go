@@ -29,6 +29,7 @@ const (
 	pairingTimeout        = 3 * time.Minute  // waiting for the QR code scan
 	shutdownTimeout       = 15 * time.Second // graceful HTTP shutdown before cancelling operations
 	healthcheckTimeout    = 3 * time.Second  // whole `healthcheck` subcommand request
+	schemaCheckTimeout    = 2 * time.Minute  // read-only schema guard of both databases at start
 )
 
 // dbContext bounds a single SQLite statement.

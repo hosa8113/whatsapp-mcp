@@ -1185,8 +1185,17 @@ class SchemaTests(RestoreCase):
 
     def test_expected_schemas_match_the_sources(self):
         src = (preflight.REPO / "whatsapp-bridge" / "main.go").read_text()
-        m = re.search(r"Create tables if they don't exist\n\t_, err = db.Exec\(`(.*?)`\)", src, re.S)
+        m = re.search(r"\nconst messagesSchemaSQL = `(.*?)`\n", src, re.S)
         self.assertEqual(m.group(1), worker.MESSAGES_SCHEMA_SQL)
+        self.assertIn("db.Exec(messagesSchemaSQL)", src)
+        # the shared definition (testdata/schema_compat.json) the bridge's guard is bound to as well
+        compat = json.loads((preflight.REPO / "testdata" / "schema_compat.json").read_text())
+        self.assertEqual((compat["format"], compat["rule_version"]), ("whatsapp-mcp-schema-compat", 1))
+        self.assertEqual((compat["session"]["version"], compat["session"]["compat"]), (16, 8))
+        self.assertEqual({k: tuple(v) for k, v in compat["session"]["tables"].items()}, worker.SESSION_TABLES)
+        self.assertEqual(compat["messages"], {"fingerprint_sha256": worker.expected_messages_fingerprint(),
+                                              "user_version": 0})
+        self.assertEqual(compat["label"], preflight.schema_compat_label())
         con = sqlite3.connect(":memory:")
         con.executescript(WHATSMEOW_SQL)
         con.execute("CREATE TABLE whatsmeow_version (version INTEGER, compat INTEGER)")

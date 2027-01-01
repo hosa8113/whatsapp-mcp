@@ -43,28 +43,9 @@ type Message struct {
 	Filename  string
 }
 
-// Database handler for storing message history
-type MessageStore struct {
-	db     *sql.DB
-	policy SyncPolicy
-}
-
-// Initialize message store in dir (the store directory, prepared by
-// prepareRuntimeDirs and prepareDatabaseFiles in production)
-func newMessageStoreAt(dir string, policy SyncPolicy) (*MessageStore, error) {
-	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("failed to create store directory: %v", err)
-	}
-
-	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:"+filepath.Join(dir, "messages.db")+"?_foreign_keys=on&_busy_timeout=5000")
-	if err != nil {
-		return nil, fmt.Errorf("failed to open message database: %v", err)
-	}
-
-	// Create tables if they don't exist
-	_, err = db.Exec(`
+// messagesSchemaSQL creates the message database. The schema guard compares
+// an existing messages.db with exactly these tables (schema_guard.go).
+const messagesSchemaSQL = `
 		CREATE TABLE IF NOT EXISTS chats (
 			jid TEXT PRIMARY KEY,
 			name TEXT,
@@ -94,7 +75,30 @@ func newMessageStoreAt(dir string, policy SyncPolicy) (*MessageStore, error) {
 			label TEXT,
 			added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		);
-	`)
+	`
+
+// Database handler for storing message history
+type MessageStore struct {
+	db     *sql.DB
+	policy SyncPolicy
+}
+
+// Initialize message store in dir (the store directory, prepared by
+// prepareRuntimeDirs and prepareDatabaseFiles in production)
+func newMessageStoreAt(dir string, policy SyncPolicy) (*MessageStore, error) {
+	// Create directory for database if it doesn't exist
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create store directory: %v", err)
+	}
+
+	// Open SQLite database for messages
+	db, err := sql.Open("sqlite3", "file:"+filepath.Join(dir, "messages.db")+"?_foreign_keys=on&_busy_timeout=5000")
+	if err != nil {
+		return nil, fmt.Errorf("failed to open message database: %v", err)
+	}
+
+	// Create tables if they don't exist
+	_, err = db.Exec(messagesSchemaSQL)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
@@ -970,12 +974,39 @@ func runBridge() int {
 	}
 	appLog.Info("session_lock_acquired")
 
+	// S5: read-only schema check before any database file is created,
+	// changed or opened for writing (whatsmeow would migrate automatically).
+	schemaCtx, cancelSchema := context.WithTimeout(signalCtx, schemaCheckTimeout)
+	schema, err := checkDatabaseSchemas(schemaCtx, prepared)
+	cancelSchema()
+	var refusal *schemaRefusal
+	if errors.As(err, &refusal) {
+		appLog.Error("session_schema_refused", "session", refusal.session, "messages", refusal.messages, "registered", schema.Registered, "reason", refusal.reason)
+		return 1
+	} else if err != nil {
+		appLog.Error("session_schema_check_failed", "detail", err.Error())
+		return 1
+	}
+	appLog.Info("session_schema_checked", "session", schema.Session, "messages", schema.Messages, "registered", schema.Registered, "fresh", schema.Fresh)
+
+	// S1: every start that may change the session raises its generation first.
+	generation, err := advanceSessionGeneration(prepared.Store)
+	if err != nil {
+		appLog.Error("session_generation_failed", "detail", err.Error())
+		return 1
+	}
+	appLog.Info("session_generation_advanced", "generation", generation)
+
 	warnings, err = prepared.prepareDatabaseFiles()
 	for _, w := range warnings {
 		appLog.Warn("runtime_permissions_tightened", "detail", w)
 	}
 	if err != nil {
 		appLog.Error("runtime_dir_check_failed", "detail", err.Error())
+		return 1
+	}
+	if err := recheckDatabaseFiles(prepared, schema); err != nil {
+		appLog.Error("session_schema_check_failed", "detail", err.Error())
 		return 1
 	}
 	media := newMediaDirs(cfg.Dirs, prepared, cfg.Limits)
