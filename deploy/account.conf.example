@@ -65,3 +65,18 @@ MAX_OPEN_FILES=1024
 #BACKUP_MAX_MEDIA_FILE_MIB=64
 #BACKUP_MAX_TAR_MIB=4096
 #BACKUP_TIMEOUT_SECONDS=600
+
+# Restore (deploy/compose.sh <target> restore ...; README, Restore) uses the
+# target account's BACKUP_ALLOWED_SIGNERS_FILE (trusted signers, never taken
+# from a backup), the limits above and BACKUP_TIMEOUT_SECONDS. The private age
+# identity is passed only to "restore --stage --identity <file>" and is never
+# configured here. "restore --activate" requires this quarantine configuration
+# of the target: SEND_MODE=none, SEND_ALLOWLIST empty, CHAT_SYNC_MODE=none,
+# CHAT_ALLOWLIST empty, ALLOW_MONITOR_WRITE=false, MCP_TOOL_GROUPS empty.
+# A restored instance stays quarantined (never started) whatever is set here.
+#
+# Session registry (README, Session registry): start-bridge, pair (except a
+# new pairing into an empty session volume) and run-mcp require a registered,
+# active session instance. An existing session is registered explicitly once:
+#   deploy/compose.sh <account> stop-bridge
+#   deploy/compose.sh <account> session --register
