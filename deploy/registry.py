@@ -59,6 +59,17 @@ MAX_ENTRIES = 10000
 REGISTRY_LOCK_WAIT = 15.0
 MARKER_NAME = "session.instance"
 MARKER_PREFIX = "whatsapp-mcp-session-instance 1 "
+# the bridge's own start counter in the session volume (stage 07.7d, S1): raised by
+# every bridge start under the session lock before any database is opened for writing
+GENERATION_NAME = "session.generation"
+GENERATION_RE = re.compile(rb"whatsapp-mcp-session-generation 1 (0|[1-9][0-9]{0,18})\n")
+MAX_GENERATION = 2 ** 62
+PROOF_FORMAT = "whatsapp-mcp-backup-proof"
+DEPLOYMENT_FORMAT = "whatsapp-mcp-deployment"
+PROOFS_DIR = "backup-proofs"
+DEPLOYMENTS_DIR = "deployments"
+MAX_SMALL_FILE = 64 * 1024
+MAX_PROOFS = 1000
 INSTANCE_RE = re.compile(r"[0-9a-f]{32}")
 RESTORE_RE = re.compile(r"[0-9a-f]{32}")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -71,7 +82,10 @@ PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+)+")
 CONTAINER_UID = CONTAINER_GID = 10001
 
 # instance states: startable only when "active"
-INSTANCE_STATES = frozenset({"registering", "active", "activating", "quarantined", "retired", "unknown"})
+# updating / rollback_pending (stage 07.7d): an image update or rollback is not finished;
+# like every state except active they block start-bridge, pair and run-mcp
+INSTANCE_STATES = frozenset({"registering", "active", "activating", "quarantined", "retired", "unknown",
+                             "updating", "rollback_pending"})
 # restore states; nothing but staged_validated may be activated
 RESTORE_STATES = frozenset({"staged_incomplete", "staged_validated", "activated", "unknown"})
 # a restored session is never "current" (S1 is partial; S8)
@@ -138,7 +152,11 @@ def _check_vid(v) -> bool:
 def _check_snapshot(s) -> bool:
     if s is None:
         return True
-    if not isinstance(s, dict) or set(s) != {"bridge"}:
+    # without session_generation: recorded before stage 07.7d (differs from every
+    # current snapshot, so the first observation raises the generation)
+    if not isinstance(s, dict) or set(s) not in ({"bridge"}, {"bridge", "session_generation"}):
+        return False
+    if "session_generation" in s and not _is_int(s["session_generation"], 0, MAX_GENERATION - 1):
         return False
     b = s["bridge"]
     return b is None or (isinstance(b, dict) and set(b) == {"id", "started_at", "restart_count", "running"}
@@ -426,16 +444,24 @@ def account_volumes(pf, ctx) -> Dict[str, dict]:
 
 
 def snapshot(pf, ctx) -> Optional[dict]:
-    """The account's bridge container as the generation sees it; None if unclear."""
+    """The account's bridge container and the bridge's start counter in the
+    session volume, as the generation sees them; None if unclear."""
     host, cfg = ctx.host, ctx.cfg
     try:
         bridges = pf.bridge_containers(host, cfg)
+        vol = pf.list_volumes(host, cfg).get("session")
     except pf.DeployError:
         return None
-    if len(bridges) > 1:
+    if len(bridges) > 1 or vol is None:
+        return None
+    try:
+        [counter] = read_generations(pf, ctx, [vol.mountpoint])
+    except RegistryError:
+        return None
+    if counter is None:
         return None
     if not bridges:
-        return {"bridge": None}
+        return {"bridge": None, "session_generation": counter}
     item = pf.inspect_container(host, cfg, bridges[0].id)
     if not item:
         return None
@@ -446,7 +472,7 @@ def snapshot(pf, ctx) -> Optional[dict]:
             or not isinstance(running, bool):
         return None
     return {"bridge": {"id": cid[len("sha256:"):], "started_at": started, "restart_count": restarts,
-                       "running": running}}
+                       "running": running}, "session_generation": counter}
 
 
 def observe(entry: dict, current: Optional[dict]) -> bool:
@@ -498,7 +524,9 @@ def read_marker_dir(path: str, uid: int, gid: int) -> str:
         return "dir_error -"
     try:
         names = os.listdir(dfd)
-        entries = "empty" if not names else ("lock-only" if names == ["session.lock"] else "data")
+        # the start counter holds no session data (a start that failed before any database)
+        entries = "empty" if not names else (
+            "lock-only" if set(names) in ({"session.lock"}, {"session.lock", GENERATION_NAME}) else "data")
         try:
             lst = os.lstat(MARKER_NAME, dir_fd=dfd)
         except FileNotFoundError:
@@ -516,6 +544,43 @@ def read_marker_dir(path: str, uid: int, gid: int) -> str:
                 return f"invalid {entries}"
             iid = parse_marker(os.pread(fd, 129, 0))
             return f"{iid} {entries}" if iid else f"invalid {entries}"
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def read_generation_dir(path: str, uid: int, gid: int) -> str:
+    """The bridge's start counter: 'none' (never started by a 07.7d bridge), the
+    number, or 'invalid' (unsafe, unparsable, or a leftover temporary file of an
+    interrupted update: never repaired)."""
+    try:
+        dfd = _open_session_dir(path, uid, gid)
+    except OSError:
+        return "invalid"
+    try:
+        if any(n.startswith("." + GENERATION_NAME + "-") for n in os.listdir(dfd)):
+            return "invalid"
+        try:
+            lst = os.lstat(GENERATION_NAME, dir_fd=dfd)
+        except FileNotFoundError:
+            return "none"
+        if not stat.S_ISREG(lst.st_mode):
+            return "invalid"
+        try:
+            fd = os.open(GENERATION_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except OSError:
+            return "invalid"
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (st.st_uid, st.st_gid) != (uid, gid)
+                    or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size > 64
+                    or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino)):
+                return "invalid"
+            m = GENERATION_RE.fullmatch(os.pread(fd, 65, 0))
+            if not m or int(m.group(1)) >= MAX_GENERATION:
+                return "invalid"
+            return m.group(1).decode("ascii")
         finally:
             os.close(fd)
     finally:
@@ -574,12 +639,18 @@ def write_marker_dir(path: str, dev: int, ino: int, iid: str, uid: int, gid: int
 
 
 def helper_main(argv: List[str]) -> int:
-    """marker read <uid> <gid> -- <dir>...  |  marker write <uid> <gid> <dir> <dev> <ino> <instance>"""
+    """marker read <uid> <gid> -- <dir>...  |  marker write <uid> <gid> <dir> <dev> <ino> <instance>
+    |  marker generation <uid> <gid> -- <dir>..."""
     try:
         if len(argv) >= 5 and argv[:2] == ["marker", "read"] and argv[4] == "--":
             uid, gid = int(argv[2]), int(argv[3])
             for path in argv[5:]:
                 print(read_marker_dir(path, uid, gid))
+            return 0
+        if len(argv) >= 5 and argv[:2] == ["marker", "generation"] and argv[4] == "--":
+            uid, gid = int(argv[2]), int(argv[3])
+            for path in argv[5:]:
+                print(read_generation_dir(path, uid, gid))
             return 0
         if len(argv) == 8 and argv[:2] == ["marker", "write"]:
             uid, gid = int(argv[2]), int(argv[3])
@@ -615,6 +686,28 @@ def read_markers(pf, ctx, mountpoints: List[str]) -> List[Tuple[str, str]]:
                 parts[0] in ("absent", "invalid", "dir_error") or INSTANCE_RE.fullmatch(parts[0])):
             raise RegistryError("the session marker helper returned an unexpected answer")
         result.append((parts[0], parts[1]))
+    return result
+
+
+def read_generations(pf, ctx, mountpoints: List[str]) -> List[Optional[int]]:
+    """The bridge start counters (0: none yet; None: invalid or unsafe)."""
+    if not mountpoints:
+        return []
+    rc, out = ctx.host.run(helper_argv(pf, ctx, "marker", "generation", str(pf.CONTAINER_UID),
+                                       str(pf.CONTAINER_GID), "--", *mountpoints), ctx.cfg)
+    lines = out.splitlines() if rc == 0 else []
+    if len(lines) != len(mountpoints):
+        raise RegistryError("the session marker helper failed (podman unshare)")
+    result: List[Optional[int]] = []
+    for line in lines:
+        if line == "none":
+            result.append(0)
+        elif line == "invalid":
+            result.append(None)
+        elif re.fullmatch(r"0|[1-9][0-9]{0,18}", line) and int(line) < MAX_GENERATION:
+            result.append(int(line))
+        else:
+            raise RegistryError("the session marker helper returned an unexpected answer")
     return result
 
 
@@ -721,6 +814,10 @@ def guard(pf, ctx, operation: str) -> None:
 
 def _guard(pf, ctx, operation: str) -> None:
     vids = account_volumes(pf, ctx)
+    dep = load_deployment(pf, ctx)
+    if dep is not None and dep["state"] != "idle":
+        raise RegistryError(f"{dep['operation']['kind']} {dep['operation']['id']} is not finished "
+                            f"({dep['state']}); see 'update --resolve'")
     if operation == "run-mcp":
         doc = load(pf, ctx)
         iid, e = bound_instance(pf, ctx, doc, vids)
@@ -749,7 +846,7 @@ def _guard(pf, ctx, operation: str) -> None:
         save(pf, ctx, doc, revision)
 
 
-def backup_binding(pf, ctx) -> dict:
+def backup_binding(pf, ctx, detail: Optional[dict] = None) -> dict:
     """Under the account lock, before the backup: the registry assignment that
     goes into the manifest. Unregistered accounts are backed up as
     UNREGISTERED (no marker may exist); registered ones must be active or
@@ -778,6 +875,8 @@ def backup_binding(pf, ctx) -> dict:
                 raise RegistryError("the session generation could not be observed")
             e["updated_utc"] = now_utc()
             save(pf, ctx, doc, revision)
+            if detail is not None:
+                detail.update(observed=e["observed"])
             return {"status": "REGISTERED", "instance_id": iid, "generation": e["generation"],
                     "generation_status": "OBSERVED"}
     except RegistryError as exc:
@@ -794,7 +893,14 @@ def status_line(pf, ctx) -> str:
     if found is None:
         return "registry\tunregistered"
     iid, e = found
-    return f"registry\t{e['state']}\tinstance={iid[:12]}\tgeneration={e['generation']}({generation_status(e)})"
+    line = f"registry\t{e['state']}\tinstance={iid[:12]}\tgeneration={e['generation']}({generation_status(e)})"
+    try:
+        dep = load_deployment(pf, ctx)
+    except RegistryError as exc:
+        return line + f"\tdeployment=error: {exc}"
+    if dep is not None:
+        line += f"\tdeployment={dep['state']}" + (f" operation={dep['operation']['id']}" if dep["operation"] else "")
+    return line
 
 
 # --------------------------------------------------------------------------
@@ -836,6 +942,11 @@ def _session_status(pf, ctx) -> int:
                                         else "")
         print(f"instance {iid}\t{e['state']}\tgeneration={e['generation']}({generation_status(e)})\t{origin}\t"
               f"updated={e['updated_utc']}" + (f"\treason={e['reason']}" if e["reason"] else ""))
+    dep = load_deployment(pf, ctx)
+    if dep is not None:
+        pair = lambda p: f"{p['bridge'][7:19]}/{p['mcp'][7:19]}" if p else "-"  # noqa: E731
+        print(f"deployment\t{dep['state']}\tcurrent={pair(dep['current'])}\tprevious={pair(dep['previous'])}"
+              + (f"\toperation={dep['operation']['id']} ({dep['operation']['kind']})" if dep["operation"] else ""))
     for rid, r in sorted(doc["restores"].items(), key=lambda x: x[1]["created_utc"]):
         if r["account"] == ctx.cfg.account:
             print(f"restore {rid}\t{r['state']}\tsource={r['source_account']}\tfreshness={r['freshness'] or '-'}")
@@ -910,6 +1021,222 @@ def _retire(pf, ctx, iid: str) -> int:
         save(pf, ctx, doc, doc["revision"])
     print(f"retired: instance {iid} (nothing deleted; volumes, marker and backups stay)")
     return 0
+
+
+# --------------------------------------------------------------------------
+# Backup proofs and deployment records (stage 07.7d)
+# --------------------------------------------------------------------------
+#
+# A backup proof is written by the backup itself, under the registry lock,
+# only after the archive stream and its manifest were validated, the backup was
+# published and its signature verified. It binds the backup (id, directory,
+# ciphertext and signature digests) to the account, the session instance, the
+# registry generation and the bridge's start counter observed before the
+# backup. It holds no keys, no identities and no database digests. An update
+# accepts a backup as mandatory backup only through its proof, and only if the
+# session was demonstrably not started since (S1/S8).
+#
+# The deployment record of an account holds the image pair the account was
+# last updated to, the pair before it (for a manual rollback) and an update or
+# rollback that is not finished. Both are created exclusively or replaced
+# atomically and never repaired.
+
+IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
+OPERATION_KINDS = frozenset({"update", "rollback"})
+DEPLOYMENT_STATES = frozenset({"idle", "updating", "rollback_pending"})
+
+
+def _write_new(dfd: int, name: str, data: bytes) -> None:
+    """Exclusive creation: temporary file, fsync, link (never replaces), fsync."""
+    tmp = f".{name}-{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.link(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+    finally:
+        os.unlink(tmp, dir_fd=dfd)
+    os.fsync(dfd)
+
+
+def _replace(dfd: int, name: str, data: bytes) -> None:
+    tmp = f".{name}-{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    os.fsync(dfd)
+
+
+def _private_subdir(pf, ctx, *parts: str, create: bool) -> Optional[str]:
+    """<registry dir>/<parts>: 0700 directories of the current user; None if
+    missing and not created. The registry directory itself must exist."""
+    path = registry_dir(pf, ctx)
+    try:
+        pf._check_private_dir(ctx.host, path, "the session registry directory")
+    except pf.DeployError as exc:
+        raise RegistryError(str(exc)) from None
+    for part in parts:
+        path = os.path.join(path, part)
+        if not os.path.lexists(path):
+            if not create:
+                return None
+            os.mkdir(path, 0o700)
+            _fsync_dir(os.path.dirname(path))
+        try:
+            pf._check_private_dir(ctx.host, path, "a session registry directory")
+        except pf.DeployError as exc:
+            raise RegistryError(str(exc)) from None
+    return path
+
+
+def _open_dir(path: str) -> int:
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def _pair_ok(v) -> bool:
+    return (isinstance(v, dict) and set(v) == {"bridge", "mcp"}
+            and all(isinstance(x, str) and IMAGE_ID_RE.fullmatch(x) for x in v.values()))
+
+
+def check_proof(p, account: Optional[str] = None) -> bool:
+    keys = {"format", "format_version", "account", "instance_id", "generation", "session_generation",
+            "backup_uuid", "backup_dir", "ciphertext_sha256", "ciphertext_size", "signature_sha256",
+            "manifest_format_version", "include_downloads", "images", "created_utc"}
+    return (isinstance(p, dict) and set(p) == keys and p["format"] == PROOF_FORMAT and p["format_version"] == 1
+            and isinstance(p["account"], str) and ACCOUNT_RE.fullmatch(p["account"]) is not None
+            and (account is None or p["account"] == account)
+            and isinstance(p["instance_id"], str) and INSTANCE_RE.fullmatch(p["instance_id"]) is not None
+            and _is_int(p["generation"]) and _is_int(p["session_generation"], 0, MAX_GENERATION - 1)
+            and isinstance(p["backup_uuid"], str) and UUID_RE.fullmatch(p["backup_uuid"]) is not None
+            and isinstance(p["backup_dir"], str) and PATH_RE.fullmatch(p["backup_dir"]) is not None
+            and os.path.basename(p["backup_dir"]).endswith("-" + p["backup_uuid"])
+            and isinstance(p["ciphertext_sha256"], str) and SHA256_RE.fullmatch(p["ciphertext_sha256"]) is not None
+            and _is_int(p["ciphertext_size"], 1) and isinstance(p["signature_sha256"], str)
+            and SHA256_RE.fullmatch(p["signature_sha256"]) is not None and p["manifest_format_version"] == 2
+            and isinstance(p["include_downloads"], bool) and _pair_ok(p["images"])
+            and isinstance(p["created_utc"], str) and TS_RE.fullmatch(p["created_utc"]) is not None)
+
+
+def record_backup_proof(pf, ctx, proof: dict) -> None:
+    """Under the account lock (the backup holds it); takes the registry lock."""
+    if not check_proof(proof, ctx.cfg.account):
+        raise RegistryError("the backup proof is invalid")
+    data = json.dumps(proof, indent=1, sort_keys=True).encode("utf-8") + b"\n"
+    with registry_lock(pf, ctx):
+        doc = load(pf, ctx)
+        e = doc["instances"].get(proof["instance_id"])
+        if e is None or e["account"] != ctx.cfg.account or e["generation"] != proof["generation"]:
+            raise RegistryError("the session generation changed during the backup; no proof was recorded")
+        d = _private_subdir(pf, ctx, PROOFS_DIR, ctx.cfg.account, create=True)
+        dfd = _open_dir(d)
+        try:
+            _write_new(dfd, proof["backup_uuid"] + ".json", data)
+        finally:
+            os.close(dfd)
+
+
+def load_backup_proofs(pf, ctx) -> List[dict]:
+    """Every proof of the account; any unexpected or invalid file refuses."""
+    d = _private_subdir(pf, ctx, PROOFS_DIR, ctx.cfg.account, create=False) \
+        if os.path.lexists(registry_dir(pf, ctx)) else None
+    if d is None:
+        return []
+    names = sorted(os.listdir(d))
+    if len(names) > MAX_PROOFS:
+        raise RegistryError("too many backup proofs")
+    proofs = []
+    for name in names:
+        if not re.fullmatch(r"[0-9a-f-]{36}\.json", name):
+            raise RegistryError("the backup proof directory contains an unexpected file (leftover of an "
+                                "interrupted write?); never removed automatically")
+        try:
+            p = strict_json(_read_file(pf, ctx, os.path.join(d, name)))
+        except (UnicodeDecodeError, ValueError, RecursionError, FileNotFoundError):
+            raise RegistryError("a backup proof is damaged") from None
+        if not check_proof(p, ctx.cfg.account) or name != p["backup_uuid"] + ".json":
+            raise RegistryError("a backup proof is invalid")
+        proofs.append(p)
+    return proofs
+
+
+def _check_operation(o) -> bool:
+    keys = {"id", "kind", "instance_id", "old_container", "target", "previous", "backup_uuid", "log_export",
+            "started_utc"}
+    return (isinstance(o, dict) and set(o) == keys and isinstance(o["id"], str) and INSTANCE_RE.fullmatch(o["id"])
+            and o["kind"] in OPERATION_KINDS
+            and isinstance(o["instance_id"], str) and INSTANCE_RE.fullmatch(o["instance_id"]) is not None
+            and (o["old_container"] is None or (isinstance(o["old_container"], str)
+                                                and SHA256_RE.fullmatch(o["old_container"]) is not None))
+            and _pair_ok(o["target"]) and _pair_ok(o["previous"]) and _opt(o["backup_uuid"], UUID_RE)
+            and (o["log_export"] is None or (isinstance(o["log_export"], str) and PATH_RE.fullmatch(o["log_export"])))
+            and isinstance(o["started_utc"], str) and TS_RE.fullmatch(o["started_utc"]) is not None)
+
+
+def check_deployment(d, account: str) -> bool:
+    keys = {"format", "format_version", "account", "revision", "state", "operation", "current", "previous",
+            "updated_utc"}
+    return (isinstance(d, dict) and set(d) == keys and d["format"] == DEPLOYMENT_FORMAT and d["format_version"] == 1
+            and d["account"] == account and _is_int(d["revision"]) and d["state"] in DEPLOYMENT_STATES
+            and ((d["state"] == "idle") == (d["operation"] is None))
+            and (d["operation"] is None or _check_operation(d["operation"]))
+            and (d["operation"] is None or d["operation"]["kind"] == {"updating": "update",
+                                                                      "rollback_pending": "rollback"}[d["state"]])
+            and (d["current"] is None or _pair_ok(d["current"])) and (d["previous"] is None or _pair_ok(d["previous"]))
+            and isinstance(d["updated_utc"], str) and TS_RE.fullmatch(d["updated_utc"]) is not None)
+
+
+def load_deployment(pf, ctx) -> Optional[dict]:
+    """The account's deployment record; None before its first update."""
+    if not os.path.lexists(registry_dir(pf, ctx)):
+        return None
+    d = _private_subdir(pf, ctx, DEPLOYMENTS_DIR, create=False)
+    if d is None:
+        return None
+    path = os.path.join(d, ctx.cfg.account + ".json")
+    try:
+        data = _read_file(pf, ctx, path)
+    except FileNotFoundError:
+        return None
+    try:
+        doc = strict_json(data)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise RegistryError("the deployment record is damaged; it is never repaired automatically") from None
+    if not check_deployment(doc, ctx.cfg.account):
+        raise RegistryError("the deployment record is invalid; it is never repaired automatically")
+    return doc
+
+
+def save_deployment(pf, ctx, doc: dict, expected_revision: Optional[int]) -> dict:
+    """Under the registry lock; expected_revision None: the record must not exist yet."""
+    doc = dict(doc, revision=0 if expected_revision is None else expected_revision + 1, updated_utc=now_utc())
+    if not check_deployment(doc, ctx.cfg.account):
+        raise RegistryError("the deployment record would be invalid; nothing was changed")
+    current = load_deployment(pf, ctx)
+    if (current is None) != (expected_revision is None) or (current is not None
+                                                            and current["revision"] != expected_revision):
+        raise RegistryError("the deployment record was changed concurrently; nothing was changed")
+    d = _private_subdir(pf, ctx, DEPLOYMENTS_DIR, create=True)
+    data = json.dumps(doc, indent=1, sort_keys=True).encode("utf-8") + b"\n"
+    dfd = _open_dir(d)
+    try:
+        if expected_revision is None:
+            _write_new(dfd, ctx.cfg.account + ".json", data)
+        else:
+            _replace(dfd, ctx.cfg.account + ".json", data)
+    finally:
+        os.close(dfd)
+    return doc
 
 
 if __name__ == "__main__":

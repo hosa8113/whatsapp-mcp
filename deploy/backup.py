@@ -954,8 +954,9 @@ def _run(pf, ctx, include_downloads: bool, state: Dict[str, object]) -> int:
                 eprint(f"error: {p}")
             raise BackupError(f"backup refused: {len(problems)} problem(s); nothing was created or started",
                               EXIT_REFUSED)
+        observed: Dict[str, object] = {}
         try:
-            binding = pf._load_module("registry").backup_binding(pf, ctx)
+            binding = pf._load_module("registry").backup_binding(pf, ctx, observed)
         except pf.DeployError as exc:
             raise BackupError(str(exc), EXIT_REFUSED) from None
         config = config_bytes(pf, ctx)
@@ -1049,6 +1050,8 @@ def _run(pf, ctx, include_downloads: bool, state: Dict[str, object]) -> int:
         if not job.staging_created:
             raise BackupError("no encrypted data was written")
         size, digest = publish(pf, host, job, state["key_fd"], state["signers_fd"])
+        if binding["status"] == "REGISTERED":
+            record_proof(pf, ctx, job, s, binding, observed, backup_uuid, run_input, size, digest, include_downloads)
     final = os.path.join(s.account_dir, job.final_name)
     print(final)
     eprint(f"ok: backup published: {final}")
@@ -1063,6 +1066,39 @@ def _run(pf, ctx, include_downloads: bool, state: Dict[str, object]) -> int:
         eprint(f"warning: the finished reader container {cid[:12]} still exists (state {leftover[0].state}); "
                "check 'podman ps -a'")
     return EXIT_OK
+
+
+def record_proof(pf, ctx, job: Run, s: Settings, binding: dict, observed: dict, backup_uuid: str, run_input: dict,
+                 size: int, digest: str, include_downloads: bool) -> None:
+    """The local proof an update needs (registry, stage 07.7d): only after the
+    stream, the manifest and the published signature were verified. Without it
+    the backup is published and valid, but never counts as mandatory backup."""
+    registry = pf._load_module("registry")
+    try:
+        dfd = os.open(job.final_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      dir_fd=job.account_fd)
+        try:
+            sig_fd = _open_in(dfd, SIG_NAME)
+            try:
+                _, sig_digest = _hash_fd(sig_fd)
+            finally:
+                os.close(sig_fd)
+        finally:
+            os.close(dfd)
+        snap = observed.get("observed")
+        proof = {"format": registry.PROOF_FORMAT, "format_version": 1, "account": ctx.cfg.account,
+                 "instance_id": binding["instance_id"], "generation": binding["generation"],
+                 "session_generation": snap["session_generation"] if isinstance(snap, dict) else -1,
+                 "backup_uuid": backup_uuid, "backup_dir": os.path.join(s.account_dir, job.final_name),
+                 "ciphertext_sha256": digest, "ciphertext_size": size, "signature_sha256": sig_digest,
+                 "manifest_format_version": br.FORMAT_VERSION, "include_downloads": include_downloads,
+                 "images": {"bridge": run_input["images"]["bridge"]["id"], "mcp": run_input["images"]["mcp"]["id"]},
+                 "created_utc": run_input["created_utc"]}
+        registry.record_backup_proof(pf, ctx, proof)
+    except (OSError, KeyError, TypeError, registry.RegistryError, pf.DeployError) as exc:
+        reason = str(exc) if isinstance(exc, (registry.RegistryError, pf.DeployError)) else type(exc).__name__
+        raise BackupError(f"the backup was published and verified, but its update proof could not be recorded "
+                          f"({reason}); it never counts as mandatory backup", EXIT_UNCONFIRMED) from None
 
 
 def prepare_dirs(host, s: Settings, run: Run) -> None:

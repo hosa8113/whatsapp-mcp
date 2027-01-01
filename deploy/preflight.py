@@ -538,6 +538,17 @@ class Host:
     def isatty(self) -> bool:
         return os.isatty(0) and os.isatty(1)
 
+    def container_logs(self, argv: Sequence[str], cfg: Optional[AccountConfig], limit: int,
+                       timeout: float = 120) -> Optional[bytes]:
+        """stdout and stderr of `<engine> logs` (the bridge logs to stderr); None on
+        failure or above limit bytes."""
+        try:
+            r = subprocess.run(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=timeout, env=self.tool_env(cfg), check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return r.stdout if r.returncode == 0 and len(r.stdout) <= limit else None
+
     def mountinfo(self) -> str:
         with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
             return f.read(1 << 20)
@@ -1854,6 +1865,7 @@ def _check_before_start(ctx: Context, operation: str, resolve: Callable[[], dict
             raise DeployError("the session volume is in use by another container (pairing?); not started")
         mode = "start-bridge-existing" if plan_bridge_start(ctx, resolve) == "start" else None
         _registry().guard(sys.modules[__name__], ctx, operation)
+        require_recorded_images(ctx)
         return mode
     elif operation == "pair":
         if not host.isatty():
@@ -1863,6 +1875,7 @@ def _check_before_start(ctx: Context, operation: str, resolve: Callable[[], dict
             raise DeployError("the session volume is in use (is the bridge running? stop it first); "
                               "two processes must never open the same session")
         _registry().guard(sys.modules[__name__], ctx, operation)
+        require_recorded_images(ctx)
     elif operation == "run-mcp":
         require_ok(full_problems(ctx), "run-mcp")
         bridges = [c for c in list_containers(host, cfg, f"label=com.docker.compose.project={cfg.project}")
@@ -1875,11 +1888,27 @@ def _check_before_start(ctx: Context, operation: str, resolve: Callable[[], dict
             raise DeployError("the running bridge does not use the verified bridge image; the MCP server is "
                               "not started (stop-bridge, then start-bridge)")
         _registry().guard(sys.modules[__name__], ctx, operation)
+        require_recorded_images(ctx)
     return None
 
 
 def _registry():
     return _load_module("registry")
+
+
+def require_recorded_images(ctx: Context) -> None:
+    """start-bridge, pair and run-mcp use only the image pair of the last update
+    or rollback (stage 07.7d): changing the account file alone is never an update.
+    Before an account's first update any verified pair is used (as before 07.7d)."""
+    registry = _registry()
+    try:
+        dep = registry.load_deployment(sys.modules[__name__], ctx)
+    except registry.RegistryError as exc:
+        raise DeployError(f"{exc}; nothing was started") from None
+    if dep is not None and dep["current"] != {"bridge": ctx.image_ids.get("BRIDGE_IMAGE"),
+                                              "mcp": ctx.image_ids.get("MCP_IMAGE")}:
+        raise DeployError("the configured images are not the image pair of the last update or rollback "
+                          "(run 'update --plan'); nothing was started")
 
 
 # --------------------------------------------------------------------------
@@ -2168,7 +2197,9 @@ USAGE = ("usage: preflight.py compose <account> <operation> | preflight.py init 
          "preflight.py backup <account> [--plan] [--include-downloads] | "
          "preflight.py restore <account> --plan DIR | --stage DIR --identity FILE | --activate ID "
          "[--compare-identity] | --status ID | "
-         "preflight.py session <account> --status | --register | --retire ID")
+         "preflight.py session <account> --status | --register | --retire ID | "
+         "preflight.py update <account> --plan | --apply | --resolve ID | "
+         "preflight.py rollback <account> --plan | --apply")
 BACKUP_FLAGS = ("--plan", "--include-downloads")
 
 
@@ -2227,6 +2258,14 @@ def main(argv: Sequence[str], host: Optional[Host] = None) -> int:
             return _registry().run_session(sys.modules[__name__],
                                            Context(host, paths, load_account(host, paths, argv[1])),
                                            argv[2], argv[3] if len(argv) == 4 else None)
+        if len(argv) in (3, 4) and argv[0] in ("update", "rollback") and (
+                (len(argv) == 3 and argv[2] in ("--plan", "--apply"))
+                or (len(argv) == 4 and argv[0] == "update" and argv[2] == "--resolve")):
+            check_account_id(argv[1])
+            paths = resolve_paths(host)
+            return _load_module("update").run(sys.modules[__name__],
+                                              Context(host, paths, load_account(host, paths, argv[1])),
+                                              argv[0], argv[2], argv[3] if len(argv) == 4 else None)
         raise UsageError(USAGE)
     except DeployError as exc:
         eprint(f"error: {exc}")
