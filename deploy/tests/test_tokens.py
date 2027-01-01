@@ -42,8 +42,8 @@ class TokenFileReaderTests(unittest.TestCase):
         self.addCleanup(os.umask, old)
         import tempfile
         self.dir = Path(tempfile.mkdtemp(prefix="wa-token-test-"))
-        self.addCleanup(lambda: subprocess.run(["chmod", "-R", "u+rwx", str(self.dir)], check=False)
-                        or subprocess.run(["rm", "-rf", str(self.dir)], check=False))
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.dir)], check=False)
+        self.addCleanup(subprocess.run, ["chmod", "-R", "u+rwx", str(self.dir)], check=False)
 
     def file(self, name, data, mode=0o600):
         p = self.dir / name
@@ -178,6 +178,7 @@ class UniquenessOperationTests(DeployTestCase):
     def setUp(self):
         super().setUp()
         self.provision()
+        self.register_session()
         self.fake_socket()
         self.addCleanup(setattr, preflight, "TOKEN_LOCK_WAIT", preflight.TOKEN_LOCK_WAIT)
         preflight.TOKEN_LOCK_WAIT = 0.3
