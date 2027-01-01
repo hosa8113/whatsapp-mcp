@@ -192,6 +192,8 @@ def digest(path) -> str:
 
 
 class BackupCase(DeployTestCase):
+    host_class = BackupHost
+
     @classmethod
     def setUpClass(cls):
         cls.keys_root = Path(tempfile.mkdtemp(prefix="wa-backup-keys-"))
@@ -203,7 +205,7 @@ class BackupCase(DeployTestCase):
 
     def setUp(self):
         super().setUp()
-        self.host = BackupHost(self.root, self.environ)
+        self.host = self.host_class(self.root, self.environ)
         self.keydir = self.root / "keys"
         self.keydir.mkdir(mode=0o700)
         for name in ("signing_ed25519",):
@@ -525,7 +527,9 @@ class ArchiveTests(BackupCase):
                          (self.config_dir / "accounts" / f"{self.account}.conf").read_bytes())
         manifest = json.loads(files["MANIFEST.json"])
         self.assertEqual(manifest["session_freshness"], "UNVERIFIED")
-        self.assertEqual(manifest["format_version"], 1)
+        self.assertEqual(manifest["format_version"], 2)
+        self.assertEqual(manifest["session_registry"], {"status": "UNREGISTERED", "instance_id": None,
+                                                        "generation": None, "generation_status": "NONE"})
         self.assertEqual(manifest["account"], self.account)
         self.assertEqual(manifest["session"], {"integrity": "ok", "whatsmeow_version": 16, "whatsmeow_compat": 8,
                                                "device_count": 1})
@@ -711,7 +715,7 @@ class StreamFormatTests(unittest.TestCase):
 
     def manifest(self, members):
         listed = [{"path": n, "size": len(d), "sha256": hashlib.sha256(d).hexdigest()} for n, d in members]
-        return json.dumps({"format": br.FORMAT, "format_version": 1, "session_freshness": "UNVERIFIED",
+        return json.dumps({"format": br.FORMAT, "format_version": br.FORMAT_VERSION, "session_freshness": "UNVERIFIED",
                            "members": listed, "status": {"complete": True}}).encode()
 
     def validate(self, data, downloads=False, chunk=777):

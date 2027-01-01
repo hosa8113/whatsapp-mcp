@@ -4,6 +4,10 @@
 #   deploy/compose.sh <account> <operation>
 #   deploy/compose.sh <account> import-upload <file>
 #   deploy/compose.sh <account> backup [--plan] [--include-downloads]
+#   deploy/compose.sh <account> restore --plan|--stage <backup-directory> [--identity <age-identity-file>]
+#   deploy/compose.sh <account> restore --activate <restore-id> [--compare-identity]
+#   deploy/compose.sh <account> restore --status <restore-id>
+#   deploy/compose.sh <account> session --status|--register|--retire <instance-id>
 #
 # Operations:
 #   config        resolved Compose configuration (allowlists redacted)
@@ -22,6 +26,14 @@
 #                 messages and account file into BACKUP_DIR; the bridge must
 #                 be stopped (never stopped here); --plan checks read-only,
 #                 --include-downloads adds completed downloads
+#   restore       --plan checks a backup read-only (signature, no key);
+#                 --stage decrypts it into new staging volumes (needs
+#                 --identity); --activate copies a validated staging set into
+#                 the empty volumes of the account as a QUARANTINED instance
+#                 (never started or connected); --status shows a restore
+#   session       session registry: --status, --register (explicit
+#                 registration and marker migration of a stopped session),
+#                 --retire (explicit; deletes nothing)
 #
 # No other operation and no extra Compose argument is accepted: no down, rm,
 # prune, exec, build, pull or push. The account configuration is read from
@@ -31,7 +43,7 @@
 # to the container engine directly.
 set -euo pipefail
 
-usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 [ $# -ge 2 ] || usage
 account="$1"
@@ -44,6 +56,18 @@ elif [ "$operation" = backup ]; then
     case "$flag" in --plan|--include-downloads) ;; *) usage ;; esac
   done
   [ $# -lt 4 ] || [ "$3" != "$4" ] || usage
+elif [ "$operation" = restore ]; then
+  case "$#:${3:-}" in
+    4:--plan|4:--status|4:--activate) ;;
+    5:--activate) [ "$5" = --compare-identity ] || usage ;;
+    6:--stage) [ "$5" = --identity ] || usage ;;
+    *) usage ;;
+  esac
+elif [ "$operation" = session ]; then
+  case "$#:${3:-}" in
+    3:--status|3:--register|4:--retire) ;;
+    *) usage ;;
+  esac
 else
   [ $# -eq 2 ] || usage
 fi
@@ -52,7 +76,7 @@ if ! [[ "$account" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]]; then
   exit 2
 fi
 case "$operation" in
-  config|validate|status|start-bridge|stop-bridge|run-mcp|pair|import-upload|backup) ;;
+  config|validate|status|start-bridge|stop-bridge|run-mcp|pair|import-upload|backup|restore|session) ;;
   *) echo "error: operation not allowed: $operation" >&2; usage ;;
 esac
 
@@ -63,7 +87,8 @@ if [ "$operation" = import-upload ]; then
   # the file name is passed as one argument: never expanded, evaluated or parsed as an option
   exec "$python" -I "$here/preflight.py" import-upload "$account" "$3"
 fi
-if [ "$operation" = backup ]; then
-  exec "$python" -I "$here/preflight.py" backup "$account" "${@:3}"
+if [ "$operation" = backup ] || [ "$operation" = restore ] || [ "$operation" = session ]; then
+  # every argument is passed as one argument: never expanded, evaluated or parsed by a shell
+  exec "$python" -I "$here/preflight.py" "$operation" "$account" "${@:3}"
 fi
 exec "$python" -I "$here/preflight.py" compose "$account" "$operation"

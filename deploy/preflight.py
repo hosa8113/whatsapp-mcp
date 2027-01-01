@@ -9,6 +9,9 @@ own configuration file, networks, volumes, upload directory and token file.
   preflight.py init <account> [--plan]          explicit account initialisation
   preflight.py import-upload <account> <file>   copy one file into the account's upload directory
   preflight.py backup <account> [--plan] [--include-downloads]   encrypted offline backup (backup.py)
+  preflight.py restore <account> --plan DIR | --stage DIR --identity FILE | --activate ID [--compare-identity]
+                                 | --status ID                      restore (restore.py)
+  preflight.py session <account> --status | --register | --retire ID   session registry (registry.py)
 
 Rules:
 - The account file is parsed strictly (KEY=VALUE, known keys, restricted
@@ -536,6 +539,10 @@ class Host:
 
     def backup_reader_argv(self, cli: str, cid: str) -> List[str]:
         """Starts the created backup reader container attached (stdin and stdout)."""
+        return [cli, "start", "--attach", "--interactive", cid]
+
+    def restore_worker_argv(self, cli: str, cid: str) -> List[str]:
+        """Starts the created restore worker container attached (stdin and stdout)."""
         return [cli, "start", "--attach", "--interactive", cid]
 
 
@@ -1788,6 +1795,7 @@ def run_compose(ctx: Context, operation: str) -> int:
                 recorded = container_health(host, cfg, c.id)
                 health, last = (recorded, "-") if c.state == "running" else ("-", recorded)
             print(f"{c.service or '?'}\t{c.state}\thealth={health}\tlast-health={last}")
+        print(_registry().status_line(sys.modules[__name__], ctx))
         return 0
 
     def resolve() -> dict:
@@ -1822,8 +1830,9 @@ def _check_before_start(ctx: Context, operation: str, resolve: Callable[[], dict
         others = [c for c in session_users(host, cfg) if (c.project, c.service) != (cfg.project, "bridge")]
         if others:
             raise DeployError("the session volume is in use by another container (pairing?); not started")
-        if plan_bridge_start(ctx, resolve) == "start":
-            return "start-bridge-existing"
+        mode = "start-bridge-existing" if plan_bridge_start(ctx, resolve) == "start" else None
+        _registry().guard(sys.modules[__name__], ctx, operation)
+        return mode
     elif operation == "pair":
         if not host.isatty():
             raise DeployError("pair needs an interactive terminal")
@@ -1831,6 +1840,7 @@ def _check_before_start(ctx: Context, operation: str, resolve: Callable[[], dict
         if session_users(host, cfg):
             raise DeployError("the session volume is in use (is the bridge running? stop it first); "
                               "two processes must never open the same session")
+        _registry().guard(sys.modules[__name__], ctx, operation)
     elif operation == "run-mcp":
         require_ok(full_problems(ctx), "run-mcp")
         bridges = [c for c in list_containers(host, cfg, f"label=com.docker.compose.project={cfg.project}")
@@ -1842,7 +1852,12 @@ def _check_before_start(ctx: Context, operation: str, resolve: Callable[[], dict
         if image is None or image != ctx.image_ids.get("BRIDGE_IMAGE"):
             raise DeployError("the running bridge does not use the verified bridge image; the MCP server is "
                               "not started (stop-bridge, then start-bridge)")
+        _registry().guard(sys.modules[__name__], ctx, operation)
     return None
+
+
+def _registry():
+    return _load_module("registry")
 
 
 # --------------------------------------------------------------------------
@@ -2128,8 +2143,22 @@ def _run_init_locked(ctx: Context, plan_only: bool) -> int:
 
 USAGE = ("usage: preflight.py compose <account> <operation> | preflight.py init <account> [--plan] | "
          "preflight.py import-upload <account> <file> | "
-         "preflight.py backup <account> [--plan] [--include-downloads]")
+         "preflight.py backup <account> [--plan] [--include-downloads] | "
+         "preflight.py restore <account> --plan DIR | --stage DIR --identity FILE | --activate ID "
+         "[--compare-identity] | --status ID | "
+         "preflight.py session <account> --status | --register | --retire ID")
 BACKUP_FLAGS = ("--plan", "--include-downloads")
+
+
+def _restore_args(args: List[str]) -> Optional[Tuple[str, str, Optional[str], bool]]:
+    """(action, value, identity, compare_identity) of the fixed restore forms; None otherwise."""
+    if len(args) == 2 and args[0] in ("--plan", "--activate", "--status"):
+        return args[0], args[1], None, False
+    if len(args) == 3 and args[0] == "--activate" and args[2] == "--compare-identity":
+        return args[0], args[1], None, True
+    if len(args) == 4 and args[0] == "--stage" and args[2] == "--identity":
+        return args[0], args[1], args[3], False
+    return None
 
 
 def main(argv: Sequence[str], host: Optional[Host] = None) -> int:
@@ -2159,6 +2188,23 @@ def main(argv: Sequence[str], host: Optional[Host] = None) -> int:
             backup = _load_module("backup")
             return backup.run(sys.modules[__name__], Context(host, paths, load_account(host, paths, argv[1])),
                               plan="--plan" in flags, include_downloads="--include-downloads" in flags)
+        if len(argv) >= 2 and argv[0] == "restore":
+            parsed = _restore_args(list(argv[2:]))
+            if parsed is None:
+                raise UsageError(USAGE)
+            check_account_id(argv[1])
+            paths = resolve_paths(host)
+            restore = _load_module("restore")
+            action, value, identity, compare = parsed
+            return restore.run(sys.modules[__name__], Context(host, paths, load_account(host, paths, argv[1])),
+                               action, value, identity, compare)
+        if len(argv) in (3, 4) and argv[0] == "session" and (
+                (len(argv) == 3 and argv[2] in ("--status", "--register")) or (len(argv) == 4 and argv[2] == "--retire")):
+            check_account_id(argv[1])
+            paths = resolve_paths(host)
+            return _registry().run_session(sys.modules[__name__],
+                                           Context(host, paths, load_account(host, paths, argv[1])),
+                                           argv[2], argv[3] if len(argv) == 4 else None)
         raise UsageError(USAGE)
     except DeployError as exc:
         eprint(f"error: {exc}")

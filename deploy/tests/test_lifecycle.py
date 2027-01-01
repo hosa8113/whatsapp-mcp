@@ -35,6 +35,7 @@ class LifecycleTestCase(OperationTestCase):
     def setUp(self):
         super().setUp()
         self.provision()
+        self.register_session()
         self.fake_socket()
         bridge_id = self.host.images[self.values["BRIDGE_IMAGE"]]["Id"]
         self.image_id = "sha256:" + bridge_id
@@ -414,7 +415,8 @@ class StatusTests(LifecycleTestCase):
                 self.existing(state)
                 self.host.health = {"b1": "healthy"}
                 _, out, _ = self.run_op("status")
-                self.assertEqual(out.splitlines(), [f"bridge\t{state}\thealth=-\tlast-health=healthy"])
+                self.assertEqual(out.splitlines()[:-1], [f"bridge\t{state}\thealth=-\tlast-health=healthy"])
+                self.assertRegex(out.splitlines()[-1], r"^registry\tactive\tinstance=[0-9a-f]{12}\tgeneration=")
                 self.assertNotIn("health=healthy\t", out)
         self.assert_not_started()
 
@@ -422,7 +424,7 @@ class StatusTests(LifecycleTestCase):
         self.existing("running")
         self.host.health = {"b1": "unhealthy"}
         _, out, _ = self.run_op("status")
-        self.assertEqual(out.splitlines(), ["bridge\trunning\thealth=unhealthy\tlast-health=-"])
+        self.assertEqual(out.splitlines()[:-1], ["bridge\trunning\thealth=unhealthy\tlast-health=-"])
 
     def test_status_needs_no_compose_config_and_no_lock(self):
         self.existing()

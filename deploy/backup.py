@@ -13,6 +13,9 @@ Loaded by preflight.py, which passes itself as `pf`. Flow (README, Backup):
     capabilities, only deploy/backup_reader.py mounted besides the volumes).
     Its actual engine configuration is compared with the expected one; on any
     difference it is removed unstarted.
+    The session registry binding (registry.backup_binding) is recorded: an
+    unregistered account without a session marker, or its active or
+    quarantined instance with a matching marker and the observed generation.
  4. The reader holds the session lock and streams the TAR through this
     process (backup_reader.StreamValidator) into age. The private staging
     directory is created only with the first byte of a valid stream.
@@ -843,7 +846,7 @@ def run_plan(pf, ctx, include_downloads: bool) -> int:
             note("ok", "offline: no container holds the account's volumes (checked again under the account lock)")
     except pf.DeployError as exc:
         note("PROBLEM", str(exc), EXIT_FAILED)
-    for item in ("account lock", "session lock (taken by the reader)", "journal/WAL/SHM files",
+    for item in ("account lock", "session registry binding", "session lock (taken by the reader)", "journal/WAL/SHM files",
                  "database integrity", "device count", "schema versions", "file sizes and the exact archive size",
                  "account file secret check", "signing key content"):
         note("NOT CHECKED", f"{item}: only during the backup itself")
@@ -951,6 +954,10 @@ def _run(pf, ctx, include_downloads: bool, state: Dict[str, object]) -> int:
                 eprint(f"error: {p}")
             raise BackupError(f"backup refused: {len(problems)} problem(s); nothing was created or started",
                               EXIT_REFUSED)
+        try:
+            binding = pf._load_module("registry").backup_binding(pf, ctx)
+        except pf.DeployError as exc:
+            raise BackupError(str(exc), EXIT_REFUSED) from None
         config = config_bytes(pf, ctx)
         now = datetime.now(timezone.utc).replace(microsecond=0)
         backup_uuid = str(uuid.uuid4())
@@ -966,6 +973,7 @@ def _run(pf, ctx, include_downloads: bool, state: Dict[str, object]) -> int:
             "images": {"bridge": {"id": ids["BRIDGE_IMAGE"], "labels": bridge_labels},
                        "mcp": {"id": ids["MCP_IMAGE"], "labels": mcp_labels}},
             "offline": True,
+            "session_registry": binding,
         }
         raw_input = json.dumps(run_input, sort_keys=True).encode("utf-8")
         if len(raw_input) > br.MAX_INPUT_BYTES:
@@ -1031,7 +1039,8 @@ def _run(pf, ctx, include_downloads: bool, state: Dict[str, object]) -> int:
             manifest = validator.finish()
             br.check_manifest(manifest, validator.members, {
                 "backup_uuid": backup_uuid, "account": cfg.account, "created_utc": run_input["created_utc"],
-                "deployment": run_input["deployment"], "images": run_input["images"], "limits": s.limits})
+                "deployment": run_input["deployment"], "images": run_input["images"], "limits": s.limits,
+                "session_registry": binding})
         except br.StreamError as exc:
             raise BackupError(f"the archive stream was refused: {exc}") from None
         config_member = [m for m in validator.members if m["path"] == br.CONFIG_MEMBER]
@@ -1045,7 +1054,10 @@ def _run(pf, ctx, include_downloads: bool, state: Dict[str, object]) -> int:
     eprint(f"ok: backup published: {final}")
     eprint(f"ok: {ENC_NAME}: {size} bytes, sha256 {digest}; {SIG_NAME}: verified ({SIGNER_IDENTITY}, "
            f"namespace {NAMESPACE})")
-    eprint(f"ok: members: {len(validator.members)}; session_freshness=UNVERIFIED (never demonstrably current, S8)")
+    generation = (f"instance {binding['instance_id'][:12]}, generation {binding['generation']} "
+                  f"({binding['generation_status']})" if binding["status"] == "REGISTERED" else "unregistered session")
+    eprint(f"ok: members: {len(validator.members)}; registry: {generation}; session_freshness=UNVERIFIED "
+           "(never demonstrably current, S8)")
     leftover = pf.list_containers(host, cfg, f"id={cid}")
     if leftover:
         eprint(f"warning: the finished reader container {cid[:12]} still exists (state {leftover[0].state}); "

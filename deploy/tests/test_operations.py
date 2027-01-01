@@ -125,6 +125,7 @@ class LifecycleOperationTests(OperationTestCase):
     def setUp(self):
         super().setUp()
         self.provision()
+        self.register_session()
         self.fake_socket()
 
     def test_validate(self):
@@ -372,7 +373,8 @@ class LifecycleOperationTests(OperationTestCase):
         self.host.health = {"c1": "healthy"}
         _, out, _ = self.run_op("status")
         self.assertEqual(out.splitlines(), ["bridge\trunning\thealth=healthy\tlast-health=-",
-                                         "mcp\trunning\thealth=-\tlast-health=-"])
+                                         "mcp\trunning\thealth=-\tlast-health=-", out.splitlines()[-1]])
+        self.assertRegex(out.splitlines()[-1], r"^registry\tactive\t")
         self.assert_not_started()
 
 

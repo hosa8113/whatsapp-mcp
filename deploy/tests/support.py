@@ -84,6 +84,8 @@ class FakeHost(preflight.Host):
         self.token_hook = None      # called before the token helper runs
         self.token_runs = []        # (argv as given, return code, stdout, stderr, token lock held)
         self.exec_token_lock = []   # token lock held at exec (must be False)
+        self.registry_runs = []     # (args, return code, stdout) of the session marker helper
+        self.registry_hook = None   # called with the helper args; may return (rc, stdout) instead
 
     # filesystem with owner overrides
     def lstat(self, path):
@@ -178,12 +180,16 @@ class FakeHost(preflight.Host):
         if args[:5] == ["unshare", "/usr/bin/python3", "-I", "-B", str(preflight.HERE / "token_check.py")]:
             assert args[5:9] == ["helper", "0", "10001", "--"], args[5:9]
             return self._token_helper(args)
+        if args[:5] == ["unshare", "/usr/bin/python3", "-I", "-B", str(preflight.HERE / "registry.py")]:
+            return self._registry_helper(args[5:])
         if args[:2] == ["unshare", "/usr/bin/python3"]:
             path, kind, mode, dev, ino = args[5:10]
             st = os.lstat(path)
             if (st.st_dev, st.st_ino) != (int(dev), int(ino)) or stat.S_ISLNK(st.st_mode):
                 return 3, ""
             self.owner[os.path.normpath(path)] = (MAPPED_UID, MAPPED_GID, int(mode, 8))
+            if kind == "dir":
+                os.chmod(path, int(mode, 8))
             return 0, ""
         if args[:2] == ["network", "ls"]:
             return 0, "".join(n["name"] + "\n" for n in self.networks)
@@ -222,6 +228,23 @@ class FakeHost(preflight.Host):
                 item[key] = dict(item[key], **value) if isinstance(value, dict) and key in item else value
             return 0, json.dumps([item])
         raise AssertionError(f"unexpected runtime command: {args[:3]}")
+
+    def _registry_helper(self, args):
+        """The real session marker helper without a user namespace: container
+        UID/GID 10001 is the test user."""
+        args = list(args)
+        assert args[0] == "marker" and args[2:4] == ["10001", "10001"], args[:4]
+        args[2:4] = [str(os.getuid()), str(os.getgid())]
+        if self.registry_hook:
+            answer = self.registry_hook(args)
+            if answer is not None:
+                self.registry_runs.append((args, *answer))
+                return answer
+        r = subprocess.run([sys.executable, "-I", "-B", str(preflight.HERE / "registry.py"), *args],
+                           capture_output=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
+        out = r.stdout.decode("ascii", "replace")
+        self.registry_runs.append((args, r.returncode, out))
+        return r.returncode, out
 
     def _network_create(self, args):
         """podman network create: options as preflight passes them, then the name."""
@@ -266,6 +289,7 @@ class FakeHost(preflight.Host):
         self.volumes[name] = {"Name": name, "Labels": labels, "Mountpoint": str(mountpoint)}
         if owned:
             self.owner[str(mountpoint)] = (MAPPED_UID, MAPPED_GID, 0o700)
+            mountpoint.chmod(0o700)
         return mountpoint
 
     def commands(self):
@@ -331,6 +355,29 @@ class DeployTestCase(unittest.TestCase):
                             self.values["MCP_IMAGE"]: image("whatsapp-mcp-server")}
         self.host.bridge_image = self.host.images[self.values["BRIDGE_IMAGE"]]["Id"]
         self.host.networks = [self.own_network("backend")]
+
+    def register_session(self, account=None):
+        """A registered, active session instance with its marker, as after
+        'session --register' (synthetic files only)."""
+        registry = preflight._load_module("registry")
+        account = account or self.account
+        session = Path(self.host.volumes[f"wa-{account}-session"]["Mountpoint"])
+        for name, data in (("session.lock", b""), ("whatsapp.db", b"synthetic")):
+            if not (session / name).exists():
+                (session / name).write_bytes(data)
+                (session / name).chmod(0o600)
+        paths = self.paths()
+        ctx = preflight.Context(self.host, paths, preflight.load_account(self.host, paths, account))
+        doc = registry.load(preflight, ctx, check_markers=False)
+        iid, ts = registry.new_id(), registry.now_utc()
+        doc["instances"][iid] = {"account": account, "state": "active", "volumes": registry.account_volumes(preflight, ctx),
+                                 "generation": 0, "observed": None, "pending": None, "origin": {"kind": "registered"},
+                                 "created_utc": ts, "updated_utc": ts, "reason": ""}
+        registry.save(preflight, ctx, doc, doc["revision"])
+        marker = session / registry.MARKER_NAME
+        marker.write_text(registry.MARKER_PREFIX + iid + "\n")
+        marker.chmod(0o600)
+        return iid
 
     def add_account(self, name, token_text=None, index=1, initialised=False, provisioned=False):
         """Another account of the same configuration directory with its own subnets,

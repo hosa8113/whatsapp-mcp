@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Backup reader and backup stream format 1 (stage 07.7b; Python standard library only).
+"""Backup reader and backup stream format 1 (stage 07.7b, manifest 2 since 07.7c;
+Python standard library only).
 
   backup_reader.py stream <session-dir> <messages-dir> <downloads-dir|-> <uid> <gid>
 
@@ -13,7 +14,8 @@ output on stderr is one line "reader: <code>" (codes: READER_ERRORS).
 
 The host imports this module for StreamValidator: it checks the stream while
 it passes through the wrapper on its way to age and compares every archived
-byte with the manifest.
+byte with the manifest. The restore (restore.py, restore_worker.py) uses the
+same validator on the decrypted stream.
 
 Stream format 1 (uncompressed, restricted ustar):
   session/whatsapp.db, messages/messages.db, config/account.conf,
@@ -37,7 +39,9 @@ import sys
 from typing import Dict, List, Optional, Tuple
 
 FORMAT = "whatsapp-mcp-backup"
-FORMAT_VERSION = 1
+# 1: stage 07.7b; 2: adds session_registry (stage 07.7c). The TAR layout is the same.
+FORMAT_VERSION = 2
+READABLE_FORMAT_VERSIONS = (1, 2)
 BLOCK = 512
 RECORD = 10240
 CHUNK = 1 << 20
@@ -55,7 +59,10 @@ MAX_DOWNLOAD_FILES = 100000
 MAX_NAME_BYTES = 99
 SESSION_FRESHNESS = "UNVERIFIED"
 DOWNLOAD_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,%d}" % (MAX_NAME_BYTES - len(DOWNLOAD_PREFIX) - 1))
-SESSION_ENTRIES = frozenset({"session.lock", "whatsapp.db"})
+# session.instance: the registry marker (stage 07.7c); checked, never archived (the
+# manifest records the instance id; an activated restore gets a new marker)
+MARKER_NAME = "session.instance"
+SESSION_ENTRIES = frozenset({"session.lock", "whatsapp.db", MARKER_NAME})
 MESSAGES_ENTRIES = frozenset({"messages.db"})
 SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 PARTIAL_PREFIX = ".partial-"
@@ -64,6 +71,7 @@ ACCOUNT_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
 UTC_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 LOCAL_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+INSTANCE_RE = re.compile(r"[0-9a-f]{32}")
 LABEL_VALUE_RE = re.compile(r"[ -~]{0,512}")
 LIMIT_KEYS = ("session", "messages", "downloads", "media_file", "tar")
 
@@ -159,8 +167,10 @@ def tar_size(sizes: List[int]) -> int:
 class StreamValidator:
     """Checks a format-1 stream incrementally; finish() returns the manifest."""
 
-    def __init__(self, limits: Dict[str, int], include_downloads: bool):
+    def __init__(self, limits: Dict[str, int], include_downloads: bool, sink=None):
+        """sink (restore): begin(name, size), data(bytes), end(member) for every member."""
         self.limits = limits
+        self.sink = sink
         self.include_downloads = include_downloads
         self.buf = bytearray()
         self.total = 0
@@ -198,6 +208,8 @@ class StreamValidator:
             part = bytes(self.buf[:n])
             del self.buf[:n]
             self.current["hash"].update(part)
+            if self.sink is not None:
+                self.sink.data(part)
             if self.current["path"] == MANIFEST_MEMBER:
                 self.manifest_bytes += part
             self.remaining -= n
@@ -217,6 +229,8 @@ class StreamValidator:
                 m = self.current
                 self.members.append({"path": m["path"], "size": m["size"], "mtime": m["mtime"],
                                      "sha256": m["hash"].hexdigest()})
+                if self.sink is not None:
+                    self.sink.end(self.members[-1])
                 self.state = "header" if m["path"] != MANIFEST_MEMBER else "after_manifest"
             return True
         if self.state == "after_manifest":
@@ -261,6 +275,8 @@ class StreamValidator:
         size, mtime = octal(block[124:136]), octal(block[136:148])
         self._check_order(name, size)
         self.current = {"path": name, "size": size, "mtime": mtime, "hash": hashlib.sha256()}
+        if self.sink is not None:
+            self.sink.begin(name, size)
         self.remaining = size
         self.state = "data" if size else "pad"
         self.pad = 0
@@ -472,7 +488,7 @@ def _read_input(raw: bytes) -> dict:
     except (UnicodeDecodeError, ValueError):
         raise ReaderError("input") from None
     keys = {"format_version", "backup_uuid", "account", "created_utc", "created_europe_zurich", "include_downloads",
-            "limits", "config_b64", "deployment", "images", "offline"}
+            "limits", "config_b64", "deployment", "images", "offline", "session_registry"}
     if not isinstance(run, dict) or set(run) != keys or run["format_version"] != FORMAT_VERSION:
         raise ReaderError("input")
     ok = (isinstance(run["backup_uuid"], str) and UUID_RE.fullmatch(run["backup_uuid"])
@@ -483,7 +499,8 @@ def _read_input(raw: bytes) -> dict:
           and set(run["limits"]) == set(LIMIT_KEYS)
           and all(type(v) is int and 0 < v < 2 ** 40 for v in run["limits"].values())
           and isinstance(run["config_b64"], str) and run["offline"] is True)
-    if not ok or not _valid_info(run["deployment"]) or not _valid_info(run["images"]):
+    if not ok or not _valid_info(run["deployment"]) or not _valid_info(run["images"]) \
+            or not valid_session_registry(run["session_registry"]):
         raise ReaderError("input")
     try:
         config = base64.b64decode(run["config_b64"], validate=True)
@@ -496,6 +513,18 @@ def _read_input(raw: bytes) -> dict:
         raise ReaderError("config")
     run["config"] = config
     return run
+
+
+def valid_session_registry(value: object) -> bool:
+    """The registry binding of the backed-up session (manifest 2): registered
+    (instance id, observed generation) or unregistered; never an identity."""
+    if not isinstance(value, dict) or set(value) != {"status", "instance_id", "generation", "generation_status"}:
+        return False
+    if value["status"] == "REGISTERED":
+        return (isinstance(value["instance_id"], str) and INSTANCE_RE.fullmatch(value["instance_id"]) is not None
+                and type(value["generation"]) is int and 0 <= value["generation"] < 2 ** 62
+                and value["generation_status"] in ("OBSERVED", "UNKNOWN"))
+    return value == {"status": "UNREGISTERED", "instance_id": None, "generation": None, "generation_status": "NONE"}
 
 
 def _valid_info(value: object, depth: int = 0) -> bool:
@@ -610,9 +639,10 @@ def build_manifest(run: dict, members: List[dict], session: dict, messages: dict
             "unchanged_while_read": True,
             "complete": True,
         },
+        "session_registry": run["session_registry"],
         "session_freshness": SESSION_FRESHNESS,
-        "session_freshness_note": "no session generation or instance marker exists yet (S1, S2, S6); this "
-                                  "backup is never demonstrably current (S8)",
+        "session_freshness_note": "the session generation only counts uses this engine observed (S1 partial); "
+                                  "this backup is never demonstrably current (S8)",
     }
     data = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8") + b"\n"
     if len(data) > MAX_MANIFEST_BYTES:
@@ -633,6 +663,9 @@ def stream(session_dir: str, messages_dir: str, downloads_dir: Optional[str], ui
     session_names, messages_names = _entries(sdir), _entries(mdir)
     _check_entries(session_names, SESSION_ENTRIES, "whatsapp.db")
     _check_entries(messages_names, MESSAGES_ENTRIES, "messages.db")
+    if MARKER_NAME in session_names:
+        mfd0, _ = _open_file(sdir, MARKER_NAME, uid, gid)
+        os.close(mfd0)
     sfd, sst = _open_file(sdir, "whatsapp.db", uid, gid)
     mfd, mst = _open_file(mdir, "messages.db", uid, gid)
     if sst.st_size > limits["session"] or mst.st_size > limits["messages"]:
